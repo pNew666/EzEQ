@@ -4,7 +4,7 @@ EzEQ
 A real-time, draggable equaliser curve, as a friendlier front end for
 Equalizer APO.
 
-This is version 0.2.7. The version is printed in the window, under the EzEQ name
+This is version 0.2.8. The version is printed in the window, under the EzEQ name
 in the top left, and it is also in the executable's own properties (right-click
 EzEQ.exe, Properties, Details), so you can tell which build is actually running -
 including after an upgrade that was supposed to overwrite the old one.
@@ -12,9 +12,30 @@ including after an upgrade that was supposed to overwrite the old one.
 License: GNU GPL v3 or later. The full text is in LICENSE.txt. The corresponding
 source code is https://github.com/pNew666/EzEQ. Copyright (C) 2026 pNew666.
 
+0.2.8 fixes four things about dragging, all of them reported from use:
+
+    * Dragging a point used to freeze the spectrum and stop the audio following.
+      Windows delivers WM_TIMER only when nothing else is waiting, and a drag
+      always has a frame pending, so during a drag the timer was never delivered
+      at all: no analyser frame and no config write for the whole gesture. The
+      tick is now driven by the drag's own mouse messages while the button is
+      held, and by the timer the rest of the time - one function, two callers.
+    * Dragging a dynamic band used to switch its dynamics off. The meters were
+      re-attached to their bands on every tick by matching the band's frequency,
+      and a drag changes that frequency on every mouse move, so the band's
+      envelope and its two-second reference were thrown away 30-60 times a
+      second. It now re-attaches only when the band array is actually re-ordered,
+      so a dynamic band tracks continuously while you drag it.
+    * Dragging hard used to leave the drawn curve behind the point: a meter tick
+      could declare the cached curve layer current even though the drag had just
+      changed the model. The layer can now only be re-validated while nothing has
+      invalidated it since it was built.
+    * A point now wins over a dynamic band's range handle where their hit areas
+      overlap. Pressing just right of a dynamic point used to start a range drag,
+      so the point did not follow and the range moved instead.
+
 0.2.7 adds hold-to-listen, fixes the shading that made a soloed band look like a
 solid gold column, and makes this package complete.
-
   * Hold the headphone button under the X to hear the selected band alone: on the
     press, one section is appended to the same Equalizer APO chain (a band pass at
     the band's own Q for a bell, a 0.707 low/high pass for a shelf or a cut, none

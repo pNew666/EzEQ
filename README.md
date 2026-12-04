@@ -2,7 +2,7 @@
 
 **Windows 上的系统级参数均衡器界面 —— 一个能直接拖曲线的 Equalizer APO 前端。**
 
-> 当前版本 **0.2.7** · Windows 10/11 x64 · 需要 [Equalizer APO](https://sourceforge.net/projects/equalizerapo/) 1.4.x
+> 当前版本 **0.2.8** · Windows 10/11 x64 · 需要 [Equalizer APO](https://sourceforge.net/projects/equalizerapo/) 1.4.x
 
 EzEQ 自己**不处理音频**。它把曲线变成 Equalizer APO 的配置文件，由 APO 在系统音频端点里完成滤波；EzEQ 只负责“看得见、拖得动、切得快”的那一层。因此它既能覆盖**所有系统声音**（音乐、视频、游戏、直播、会议），又保持 APO 原有的低延迟。
 
@@ -61,7 +61,7 @@ Windows 上“低延迟 + 全系统生效”这件事，Equalizer APO 已经做�
 ### 用发布包
 
 1. 安装 Equalizer APO（安装时勾选你的播放设备）。
-2. 解压 `EzEQ-0.2.7-win64.zip` 到任意目录（包内有 `EzEQ.exe`、`EzDynVST.dll`、`install.cmd`、`uninstall.cmd`、`README.txt`、`tools\ezeq_setup.ps1`）。
+2. 解压 `EzEQ-0.2.8-win64.zip` 到任意目录（包内有 `EzEQ.exe`、`EzDynVST.dll`、`install.cmd`、`uninstall.cmd`、`README.txt`、`tools\ezeq_setup.ps1`）。
 3. 运行 `install.cmd`，或 `powershell -File tools\ezeq_setup.ps1 install`。
 4. 运行 `EzEQ.exe`，拖曲线即可；它会把 `EzEQ.txt` 写到 APO 的 `config` 目录。
 
@@ -105,6 +105,7 @@ powershell -File tools\make_package.ps1 -ExePath build\EzEQ.exe
 
 ## 项目状态
 
+- **0.2.8**：拖动这条路上的四处修复——拖动期由鼠标消息驱动同一个 tick（原来 `WM_TIMER` 被绘制饿死，整个手势 0 帧分析/0 次写盘）；动态段计量器只在结构变化时重新认领（原来拖动中每秒被重置 30–60 次，动态等于失效）；曲线缓存层改成 epoch 不变量，猛拖后主曲线不再落后于点位；点位优先于动态行程柄的命中（两圈重叠 6 px）。平时行为与占用不变。
 - **0.2.7**：按住试听、色带污染修复、旋钮列 132→112、发布包补 `EzDynVST.dll`；同日重打包补完动态 EQ 四项（每实例 VST、base 增益、旧阈值迁移、prime 启动修正）与发布版单实例。
 - **已知边界**：动态段下侧阈值/ratio 字段在律里但 UI 未暴露；每段 L/R/M/S 路由、撤销/多选/复制粘贴尚未做；无外部侧链、W-Band/并行、过采样/线性相位、宿主自动化。
 - **平台**：Windows 10/11 x64；APO 1.4.x（VST2 动态段）。

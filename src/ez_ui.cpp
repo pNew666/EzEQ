@@ -729,6 +729,24 @@ enum {
 const ULONGLONG kWriteThrottleMs = 70;
 const ULONGLONG kSettleIdleMs    = 120;
 
+//! The two periodic timers. The window's clock is a plain SetTimer, and that is
+//! deliberate: its adaptive interval (10/33/100/250 ms) is what keeps an idle EzEQ
+//! near zero, and it was measured to be right.
+//!
+//! WM_TIMER has one real flaw, and it is not a flaw in the interval - it is a flaw in
+//! the DELIVERY. It is the lowest-priority message Windows synthesises and it is only
+//! produced when the queue holds nothing else, so a window that always has a frame
+//! pending never sees it. Dragging a point is exactly that window: at 1919x1058 one
+//! frame costs 27.7-28.5 ms and the pointer arrives every 16 ms, so measured
+//! 2026-12-04 the timer fired ZERO times for a whole 2 s drag - no spectrum analysis
+//! (frozen picture) and no config write (frozen audio). Holding the button still in
+//! the same window measured 92 ticks: the pointer moving is the entire difference.
+//!
+//! The answer is not a second clock. A drag already produces a message per frame, so
+//! the drag itself is a clock while it lasts: wndProc runs the same tick from
+//! WM_MOUSEMOVE (see tickFromDrag). Everything outside a drag - playback, the analyser
+//! while you listen, the writer's trailing edge, the animations, an idle window - keeps
+//! the exact schedule it had, at the exact cost it had.
 const UINT_PTR kTimerSettle  = 1;
 const UINT_PTR kTimerRepaint = 2;
 
@@ -760,8 +778,9 @@ const ULONGLONG kSpectrumIntervalMs = 30;
 //   kTimerIdleMs        nothing moves and there is nothing to analyse
 //   kTimerMinimisedMs   nothing is on screen at all
 //
-// SetTimer with the same id replaces the interval, so switching costs one call
-// and no extra state beyond the value it was last set to.
+// setTimerInterval with the same interval is a no-op, so switching costs one call
+// and no extra state beyond the value it was last set to. Changing it re-arms the
+// waitable timer, which restarts the countdown exactly as SetTimer did.
 const UINT kTimerAnimMs       = 10;
 const UINT kTimerSpectrumMs   = 33;
 const UINT kTimerIdleMs       = 100;
@@ -1000,6 +1019,13 @@ struct App {
 	HBITMAP curveBmp = nullptr;
 	HGDIOBJ curveOld = nullptr;
 	bool    curveValid = false;
+	//! The curve layer may only be re-validated if nothing has dropped it since it was
+	//! built. Two counters, one comparison, no guessing: `dropped` is bumped by every
+	//! invalidation (edit, view change, resize), `built` is stamped when renderCurveLayer
+	//! actually runs. Equal means the cached layer still describes what the screen should
+	//! show. See the claim in updateDynMeters.
+	unsigned curveDropped = 0;
+	unsigned curveBuilt = 0;
 	//! The markers' layer: transparent, same geometry as the curve layer, drawn ON TOP of the
 	//! live curve.
 	//!
@@ -1099,6 +1125,11 @@ struct App {
 	//! The frequency each meter slot is following, so the meters can follow their bands
 	//! through the re-orderings the model performs. 0 = the slot is not tracking anything.
 	float meterFreq[MAX_BANDS]{};
+	//! The structureRev the meters were last attached to. The remap only runs when it
+	//! changes - a drag changes frequencies constantly, and re-attaching on every tick
+	//! threw the dragged band's envelope away 30-60 times a second (see updateDynMeters).
+	//! A value no revision can equal forces the remap after a preset load or slot switch.
+	uint32_t meterStructureRev = 0xFFFFFFFFu;
 	//! Where a dynamic band's live curve can differ from the resting one, in client pixels.
 	//!
 	//! Measured by drawGraph while it builds the band's travel fill - the same loop already
@@ -1181,6 +1212,7 @@ struct App {
 
 	//! The interval the repaint timer is currently set to; see kTimerAnimMs.
 	UINT timerMs = kTimerAnimMs;
+
 
 	//! When the user last did something; keeps the timer fast across a burst of messages.
 	ULONGLONG lastInputMs = 0;
@@ -3607,6 +3639,7 @@ static void destroyLayers(App & a) {
 
 	a.layerW = a.layerH = 0;
 	a.cacheValid = a.curveValid = false;
+	++a.curveDropped;
 }
 
 //! Allocates the layers for a W x H client. False leaves the window blank rather
@@ -3655,6 +3688,7 @@ static bool createLayers(App & a, HDC hdc, int W, int H) {
 	a.nodeLayer = new Bitmap(W, H, W * 4, PixelFormat32bppPARGB, (BYTE *)nbits);
 
 	a.cacheValid = a.curveValid = false;
+	++a.curveDropped;
 	a.patchValid = false;
 	a.patchPrimed = false;
 	return true;
@@ -4360,7 +4394,12 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 	// knowledge. It was one, and it froze the footer - the "ms ago" counter stopped
 	// counting after the first paint.
 	if (!a.cacheValid) { renderStatic(a, rc); a.cacheValid = true; }
-	if (!a.curveValid) { renderCurveLayer(a, L); renderNodeLayer(a, L); a.curveValid = true; }
+	if (!a.curveValid) {
+		renderCurveLayer(a, L);
+		renderNodeLayer(a, L);
+		a.curveValid = true;
+		a.curveBuilt = a.curveDropped;   // this layer describes exactly this epoch
+	}
 	if (renderFooterLayer(a, L, W, H)) footPainted = true;
 
 	// Bring the frame up to date over the rectangle about to be shown.
@@ -4496,6 +4535,7 @@ void render(App & a, HDC hdc, const RECT * rects, int count, const RECT & fallba
 	if (footPainted && !footShown && a.footDc) InvalidateRect(a.hwnd, &a.footRect, FALSE);
 }
 
+
 //! Advances the live dynamic state for every band from the analyser's spectrum.
 //!
 //! The plugin's detector is a band-pass at the band's own frequency and Q, then a two-pole
@@ -4511,19 +4551,30 @@ void updateDynMeters(App & a) {
 	const int n = livePoints(s);
 	const float * db = a.spectrum.db();
 
-	// Re-attach the meter states to their bands before advancing them.
+	// Re-attach the meter states to their bands - but ONLY when the band array was
+	// actually re-ordered.
 	//
 	// dynMeter[] is indexed by band POSITION, and positions move: pointResort rotates the
-	// array when a drag crosses a neighbour, pointInsert shifts it up, pointErase down. Any
-	// of those used to leave every meter one slot out of step, and the mistake is not merely
-	// cosmetic - the envelope and the two-second reference belong to a different band, so the
-	// band triggers against another band's history for the next two seconds.
+	// array when a drag crosses a neighbour, pointInsert shifts it up, pointErase down.
+	// Any of those leaves every meter one slot out of step, and the mistake is not merely
+	// cosmetic - the envelope and the two-second reference belong to a different band, so
+	// the band triggers against another band's history for the next two seconds.
 	//
-	// Matched by frequency rather than wired into the three mutators: they live in the model,
-	// and a fourth one would arrive some day without anyone remembering this. A band that
-	// matches nothing is new and starts clean, which is the right answer anyway. Frequencies
-	// are compared exactly because the value is copied with the band, not recomputed.
-	if (db) {
+	// This used to run on EVERY tick and match by exact frequency. That is what made
+	// dragging a dynamic band feel broken: a drag changes the band's frequency on every
+	// mouse move, so the next tick could not match it, `fresh[b]` was a
+	// default-constructed meter, and the dragged band's envelope, its two-second
+	// self-reference and its offset were therefore thrown away 30-60 times a second.
+	// The band could never engage while it was being dragged - its live curve sat on the
+	// resting one - and it snapped back once the drag ended (measured 2026-12-04, and the
+	// reason "dragging a dynamic point" is the obvious case).
+	//
+	// Structure changes already have a revision: insert, erase and pointResort all bump
+	// State::structureRev, and nothing else can move a meter to another slot. So the
+	// remap is gated on it. A wholesale state change (preset load, slot switch) forces it
+	// by setting meterStructureRev to a value no revision can equal.
+	if (db && a.meterStructureRev != s.structureRev) {
+		a.meterStructureRev = s.structureRev;
 		bool claimed[MAX_BANDS] = {};
 		App::DynMeter fresh[MAX_BANDS];
 		for (int b = 0; b < n; ++b) {
@@ -4538,6 +4589,11 @@ void updateDynMeters(App & a) {
 		}
 		for (int b = n; b < MAX_BANDS; ++b) a.meterFreq[b] = 0.0f;
 		for (int b = 0; b < MAX_BANDS; ++b) a.dynMeter[b] = fresh[b];
+	} else if (db) {
+		// Keep the recorded frequencies in step with the bands even when not re-mapping,
+		// so the next remap can still match a band whose frequency was dragged.
+		for (int b = 0; b < n; ++b) a.meterFreq[b] = s.bands[b].freq;
+		for (int b = n; b < MAX_BANDS; ++b) a.meterFreq[b] = 0.0f;
 	}
 
 	// Twice a minute, say what the meter sees, for the first dynamic band. This is the line
@@ -4660,8 +4716,28 @@ void updateDynMeters(App & a) {
 		// layer - and it is the only place the live curve can differ from the resting one,
 		// which is exactly what makes "restore it" enough to erase the previous frame's curve.
 		//
-		// The curve layer still describes the curve's resting shape.
-		a.curveValid = true;
+		// The curve layer still describes the curve's resting shape - but only while
+		// nothing has moved it since it was built.
+		//
+		// This claim used to be unconditional, and it was WRONG whenever an edit was in
+		// flight. In one mouse message the order is: onMouseMove commits the new position
+		// and clears curveValid, then this function runs (the drag drives the tick) and
+		// set it back to "valid" - so the paint skipped renderCurveLayer and kept drawing
+		// the OLD curve while the point and its live curve followed the pointer. Measured
+		// 2026-12-04: the yellow composite curve visibly detached from the dragged point
+		// after a fast drag across several bands, and only then, because `moved` requires
+		// a meter to have changed by >0.05 dB - i.e. only with dynamic bands and only when
+		// the drag is fast enough to move their levels.
+		//
+		// The contract is therefore: only the thing that could make a layer stale may
+		// declare it current. Nothing here edited the model, so it may only vouch for the
+		// layer when no edit is pending and no drag is in progress.
+		// NOT a guess about who moved what: the layer may be re-validated only while it
+		// still describes the epoch it was built in. Anything that dropped it - an edit, a
+		// view change, a resize, a drag - bumped curveDropped, so this is false and the
+		// paint rebuilds. (2026-12-04: claiming it unconditionally let the drawn curve stay
+		// where it was while the dragged point moved on.)
+		if (a.curveBuilt == a.curveDropped) a.curveValid = true;
 		a.meterMoved = true;
 		// The wing's own readings move too, and only they move: the plate and the wing's
 		// chrome are cached (see paintIsland). Asked for separately from the plot, because it
@@ -4733,6 +4809,7 @@ void refreshControls(App & a) {
 
 void applyState(App & a, const State & s) {
 	a.model.state() = s;
+	a.meterStructureRev = 0xFFFFFFFFu;   // a different curve: re-attach every meter
 	commit(a);
 	refreshControls(a);
 	InvalidateRect(a.hwnd, nullptr, FALSE);
@@ -5513,25 +5590,19 @@ void onLButtonDown(App & a, POINT pt, int mods) {
 		}
 	}
 
-	// The dynamic range handle is tested before the node: it sits where the band would be
-	// when fully triggered, and pulling it is how the range is set. Ctrl-click on a node
-	// turns the band dynamic (the island gets a DYN field later; this is the same switch
-	// reachable while the graph is what the user is looking at).
-	const int rh = hitTestRangeHandle(a, L, pt);
-	if (rh >= 0) {
-		a.model.state().activeBand = rh;
-		a.dragRange = true;
-		a.dragOrigin = pt;
-		SetCapture(a.hwnd);
-		commit(a);
-		refreshControls(a);
-		InvalidateRect(a.hwnd, nullptr, FALSE);
-		return;
-	}
-
-	// Ctrl-click a node: make it dynamic (or static again). The island's DYN field will
-	// be the discoverable way in; this is the shortcut that works while the curve is what
-	// the user is looking at, and it is also how the acceptance test turns a band on.
+	// Clicks on the point itself come first, and the range handle only gets what the node
+	// did not take.
+	//
+	// It used to be the other way round. The handle sits 16 px to the right of the node
+	// and both are hit-tested with the same 11 px radius (kNodeHitR), so their circles
+	// overlap over 6 px: pressing 5-11 px right of a dynamic band's point started a RANGE
+	// drag, the point did not follow the pointer, and another parameter moved instead.
+	// From the outside that reads as "the point will not follow and something else is
+	// jumping around", and it happens exactly when a dynamic band is involved.
+	//
+	// Ctrl-click a node still turns it dynamic (or static again): the island's DYN field is
+	// the discoverable way in, this is the shortcut while the graph is what you are
+	// looking at, and it is how the acceptance test turns a band on.
 	if ((mods & MK_CONTROL) && n >= 0) {
 		a.model.state().activeBand = n;
 		toggleBandDynamic(a, n);
@@ -5548,6 +5619,23 @@ void onLButtonDown(App & a, POINT pt, int mods) {
 		refreshControls(a);
 		InvalidateRect(a.hwnd, nullptr, FALSE);
 		return;
+	}
+
+	// Nothing else claimed the press: now the dynamic range handle. It sits where the band
+	// would be when fully triggered, and pulling it is how the range is set - a separate
+	// target only when it is not competing with the band's own point.
+	{
+		const int rh = hitTestRangeHandle(a, L, pt);
+		if (rh >= 0) {
+			a.model.state().activeBand = rh;
+			a.dragRange = true;
+			a.dragOrigin = pt;
+			SetCapture(a.hwnd);
+			commit(a);
+			refreshControls(a);
+			InvalidateRect(a.hwnd, nullptr, FALSE);
+			return;
+		}
 	}
 	if (k >= 0) {
 		a.activeKnob = k;
@@ -7148,6 +7236,103 @@ void islandGrowTick(App & a) {
 	}
 	placeWing(a);
 }
+// ===========================================================================
+// The tick
+// ===========================================================================
+//
+// One function decides a frame: analyser, animations, the writer's trailing edge and
+// what to invalidate. It has TWO callers and they are not alternatives to each other:
+//
+//   WM_TIMER (kTimerRepaint)   the clock when nothing is being dragged
+//   WM_MOUSEMOVE while dragging  the drag is its own clock (tickFromDrag)
+//
+// The second exists because of a measured delivery flaw, not a speed problem: WM_TIMER
+// is never synthesised while a paint is pending, and a drag at 1919x1058 always has one
+// pending. See the note on the two timer ids near the top.
+static void runTick(App & a);
+
+//! True while the pointer is holding something that a drag changes.
+//!
+//! One definition, because it decides two things that must agree: whether the frame is
+//! whole-window (a drag moves things anywhere) and whether the drag has to drive the
+//! tick. It used to be spelled out inline with only three of the five gestures in it,
+//! which is why dragging the dynamic range handle or a dynamic slider quietly fell
+//! through to the slower path.
+static bool isDragging(const App & a) {
+	return a.dragNode || a.activeKnob >= 0 || a.dragRange || a.dragDynSlider >= 0 || a.dragOutSlider;
+}
+
+//! Writes the config if an edit is due. Runs on every tick, before the frame.
+//!
+//! Rate limited, not suppressed.
+//!
+//! The rule used to be "only once the user has actually stopped, not merely paused
+//! between two mouse-moves", gated on 1200 ms of no mouse movement. A drag never
+//! satisfies that, so a drag wrote the file zero times: the audio stayed at whatever the
+//! curve was when the drag began, until 1.2 s after it ended. That is the entire
+//! reported latency, and it was ours, not Equalizer APO's.
+//!
+//! Equalizer APO reloads its whole configuration whenever a file in its config
+//! directory changes, measured at 5.65-6.19 ms. The correct response to that number is
+//! a floor on the interval between writes - see kWriteThrottleMs - because the reload is
+//! affordable at ~14 Hz and the alternative is not hearing anything at all.
+//!
+//! Two conditions, and the second one matters:
+//!   * the throttle, so a fast drag cannot queue up reloads;
+//!   * the idle term, so the final position is always written even if the throttle
+//!     happened to reject the last edit of the drag.
+//!
+//! It is a function of its own because it is not part of deciding a frame: it runs on
+//! the same tick, but it would run on any tick, and while the window is minimised.
+//! This used to be a second SetTimer id, which is also how it came to be starved by
+//! the same mechanism as the analyser (see the tick block near the top).
+static void settleTick(App & a) {
+	if (!a.dirty) return;
+	const ULONGLONG now = GetTickCount64();
+	const bool throttledOk = (now - a.lastWriteMs) >= kWriteThrottleMs;
+	const bool settled     = (now - a.lastEditMs) >= kSettleIdleMs;
+	if (!throttledOk && !settled) return;
+
+	// The stamp is taken whether the write succeeded or not.
+	//
+	// A failure has to back off exactly like a success, or a config file that cannot be
+	// written turns into a retry at every tick - each one opening, writing and closing a
+	// temporary file. `dirty` deliberately stays set on failure so the footer can say
+	// "pending" and the next tick tries again, but at the throttle interval rather than
+	// at the tick rate.
+	const bool wrote = writeConfig(a);
+	a.lastWriteMs = now;
+	if (!wrote) {
+		// A write that fails is otherwise invisible: the footer says "pending", `dirty`
+		// stays set, and nothing anywhere says WHY. That is what a stuck pending looked
+		// like from outside - the timer pinned at its animation interval for as long as
+		// the state could not be written, no line in the log, and a config file that
+		// silently described an older curve than the window.
+		//
+		// The first failure of a streak is logged with GetLastError and the streak's
+		// length when it ends, so a transient sharing violation and a permanently
+		// unwritable file look different.
+		const ULONGLONG since = a.lastEditMs;
+		static int failStreak = 0;
+		static uint32_t failErr = 0;
+		if (failStreak == 0) {
+			failErr = apoStatus().lastError.load(std::memory_order_relaxed);
+			logLine("apo: write FAILED (first of a streak) err=%u after %llu ms of edits",
+			        failErr, (unsigned long long)(since ? now - since : 0));
+		}
+		++failStreak;
+		// Back off to a second while it keeps failing: still recovers on its own if the
+		// lock clears, without writing every tick for as long as it lasts.
+		if (failStreak >= 6) a.lastWriteMs = now - kWriteThrottleMs + 1000;
+	} else {
+		static int failStreak = 0;
+		if (failStreak > 0) {
+			logLine("apo: write recovered after %d failure(s)", failStreak);
+			failStreak = 0;
+		}
+	}
+}
+
 //! Sets the repaint timer's interval, and only does the work when it changes.
 //!
 //! Logged on change: the interval is invisible from outside, and "why is it slow
@@ -7159,6 +7344,236 @@ void setTimerInterval(App & a, UINT ms) {
 	if (a.hwnd) SetTimer(a.hwnd, kTimerRepaint, ms, nullptr);
 	logLine("ui: repaint timer %u ms", ms);
 }
+//! One tick: the config writer, then the frame decision.
+//!
+//! Called from WM_TIMER while nothing is dragged, and from WM_MOUSEMOVE while something
+//! is - the second is what a drag needs, see the tick block near the top.
+static void runTick(App & a) {
+	// The writer first, and before the minimised test: it is two comparisons when
+	// nothing is pending, it must not wait for the window to be restored, and running
+	// it here lets the footer show on this frame what this tick just wrote.
+	settleTick(a);
+	// The frame. Its block scopes the locals it declares and keeps the body at the
+	// indentation it had before it moved out of wndProc.
+	{
+		// Nothing on screen to keep up to date while the window is minimised.
+		//
+		// This is also the fix for a real waste: a minimised window has a 0x0 client,
+		// the static layers cannot be built from it, so cacheValid/curveValid
+		// stayed false, layersStale stayed true and this timer repainted the window
+		// 64 times a second for as long as it stayed minimised - 1.2-6.4% of a core
+		// with nothing on screen at all. Restoring the window sends WM_SIZE, which
+		// rebuilds every layer, so nothing is lost by stopping here.
+		if (IsIconic(a.hwnd)) {
+			setTimerInterval(a, kTimerMinimisedMs);
+			return;
+		}
+		if (a.sizeLogDue && GetTickCount64() >= a.sizeLogDue) {
+			a.sizeLogDue = 0;
+			logLayout(a);
+		}
+		// Repaint only while something on screen is actually changing.
+		//
+		// This used to fire whenever a node was merely HOVERED, on the
+		// assumption that the hover glow animates. It does not: the glow is a
+		// constant-alpha brush, so a cursor resting on a node repainted a
+		// pixel-identical frame 30 times a second for as long as it stayed
+		// there. One repaint measures 3.5 ms at 1000x700 and 4.4 ms at
+		// 1400x900, so that was 10-13% of a core, indefinitely, to redraw a
+		// picture that was not moving. Measured, not assumed - see
+		// tools\soak_probe.ps1.
+		//
+		// Removing hover from the condition costs nothing visually. The
+		// highlight appears and disappears on time because the transition
+		// itself invalidates, in onMouseMove.
+		//
+		// What genuinely animates is the footer's "wrote ... ms ago" counter,
+		// and only for the kFooterCounterMs it is shown. Once that expires
+		// and no drag is in progress, the window settles and this timer does
+		// nothing at all - which is what keeps an unattended EzEQ off the CPU.
+		//
+		// `dirty` is in here as a safety net: a write that keeps failing
+		// leaves dirty set, and the footer says "pending" while that lasts.
+		// That is a state worth showing, and it is bounded by the retry
+		// throttle rather than by anything the user does.
+		const bool dragging = isDragging(a);
+		const bool counting = a.lastWriteMs != 0 &&
+		                      (GetTickCount64() - a.lastWriteMs) < kFooterCounterMs;
+		// The analyser is the one thing allowed to repaint without the user
+		// touching anything. Its tick runs the FFT and reports whether the picture
+		// moved; silence means no repaint at all.
+		//
+		// It runs on its own, slower clock - see kSpectrumIntervalMs. Everything
+		// else on this tick (the island slide, the list's open animation, the
+		// footer's counter) still runs at the timer's rate.
+		const ULONGLONG nowTick = GetTickCount64();
+		bool spectrumChanged = false;
+		// When the timer is already running at the analyser's own rate, every tick IS a
+		// frame: gating on time again only lets timer jitter drop every third one (it ran
+		// at 22 fps instead of 30 and nobody could see why).
+		const bool specDue = (a.timerMs <= kTimerSpectrumMs) ||
+		                     (nowTick - a.lastSpectrumMs >= kSpectrumIntervalMs);
+		if (specDue) {
+			a.lastSpectrumMs = nowTick;
+			spectrumChanged = spectrumTick(a);
+		}
+
+		// The island slides towards its target on the same tick as everything else:
+		// one timer, one place where a frame is decided. A quarter of the remaining
+		// distance per tick lands a 200 px move in about 120 ms at this tick rate -
+		// fast enough to read as a movement, slow enough that the eye can follow it.
+		// One timer, one place where a frame is decided: the island's slide and the list's
+		// open animation are both stepped here, by a fixed fraction of what is left.
+		islandTick(a);
+		islandGrowTick(a);
+		popupTick(a);
+
+		// Which of the two kinds of frame this is.
+		//
+		// A stale layer means an edit or a resize landed on it and anything on
+		// screen may have moved, so the frame has to be the whole window. A
+		// spectrum tick moves only the silhouette, so the analyser composites just
+		// the rows that changed and asks for exactly their rectangle - the paint
+		// that follows is then a copy. See the comment block above
+		// paintAnalyserColumn for why that is the frame path, not an optimisation.
+
+		// A stale curve layer on its own only concerns the plot and the island.
+		//
+		// The whole-window repaint below is right for a drag, a write and the footer
+		// counter - those touch rows anywhere in the window. But while the meters are
+		// moving, the curve layer is stale on every analyser tick, and repainting the
+		// header, the footer and the output slider thirty times a second for a curve
+		// that lives in the plot is work nobody asked for. (The invalidate is clipped by
+		// what is asked for here; the paint itself is already limited to the update
+		// rectangle.)
+		if (dragging || a.dirty || counting || !a.cacheValid) {
+			InvalidateRect(a.hwnd, nullptr, FALSE);
+		} else if (a.curveValid == false) {
+			RECT rc; GetClientRect(a.hwnd, &rc);
+			const Layout L = computeLayout(rc);
+			RECT u = curveRect(L, rc.right, rc.bottom);
+			const RECT ib = islandPaintBounds(a);
+			if (ib.right > ib.left) UnionRect(&u, &u, &ib);
+			InvalidateRect(a.hwnd, &u, FALSE);
+		} else if (spectrumChanged || a.meterMoved) {
+			RECT rc; GetClientRect(a.hwnd, &rc);
+			const Layout L = computeLayout(rc);
+			// Members, not locals: analyserPoints clears them at entry, so the capacity is
+			// reused and a tick allocates nothing. Locals cost a reallocation plus a fill of
+			// roughly 40 KB thirty times a second, for as long as music plays.
+			std::vector<double> & xs = a.tickXs, & yFill = a.tickYF, & yHold = a.tickYH;
+			if (!analyserPoints(a, L, xs, yFill, yHold)) {
+				// The spectrum PICTURE is off but a dynamic band still needs the frame: there
+				// is no analyser geometry to composite with, so the region is asked for
+				// directly and the ordinary paint restores it from the cache (a bare plot)
+				// before drawing the live curve on top.
+				//
+				// The region is the band's own travel (liveSpan), not the whole curve
+				// rectangle. Asking for the whole rectangle meant a full-plot recomposite on
+				// every meter tick - measured 13.4-13.6% of a core with the spectrum off,
+				// against 3.8% with it on, i.e. hiding the spectrum cost 3.5x MORE than
+				// showing it. The live curve cannot move outside its travel, so the span is
+				// the only place the previous frame's curve has to be erased.
+				if (a.meterMoved) {
+					a.meterMoved = false;
+					const RECT cr = curveRect(L, rc.right, rc.bottom);
+					RECT span = { 0, 0, 0, 0 };
+					const int nb = livePoints(a.model.state());
+					for (int b = 0; b < nb; ++b) {
+						const Band & bd = a.model.state().bands[b];
+						if (!bd.enabled || !bd.dynOn) continue;
+						const RECT sp = a.liveSpan[b];
+						if (sp.right <= sp.left || sp.bottom <= sp.top) continue;
+						if (span.right <= span.left) span = sp;
+						else UnionRect(&span, &span, &sp);
+					}
+					// No usable span (the first frames after an edit, or a curve layer that
+					// has not been rebuilt): the whole plot rectangle is the safe answer.
+					if (span.right <= span.left) span = cr;
+					RECT u;
+					if (IntersectRect(&u, &span, &cr) && u.right > u.left && u.bottom > u.top)
+						InvalidateRect(a.hwnd, &u, FALSE);
+				}
+			} else {
+				AnalyserCols & cols = a.tickCols;
+				analyserColumns(L.graph, xs, yFill, yHold, cols);
+				// The band the analyser silhouette moved in, already composited into the
+				// frame by patchAnalyser. Its bounding box is what the paint asks for:
+				// the parts of the box that were not composited are unchanged pixels, and
+				// the per-frame marks restore what they cover (see restoreMarkBoxes).
+				RECT pr = patchAnalyser(a, L, cols);
+				if (a.meterMoved) {
+					// The drawn curve moved, so every pixel of the previous one has to be
+					// restored - but only inside the band's span, which is the only place
+					// the two curves differ (App::liveSpan).
+					//
+					// Skipping this is what made the first version of the x-range change
+					// smear: each frame's curve was drawn over the last one and thirty
+					// seconds of offsets stacked into a fan.
+					a.meterMoved = false;
+					const RECT cr = curveRect(L, rc.right, rc.bottom);
+					RECT span = { 0, 0, 0, 0 };
+					const int nb = livePoints(a.model.state());
+					for (int b = 0; b < nb; ++b) {
+						const Band & bd = a.model.state().bands[b];
+						if (!bd.enabled || !bd.dynOn) continue;
+						const RECT sp = a.liveSpan[b];
+						if (sp.right <= sp.left || sp.bottom <= sp.top) continue;
+						if (span.right <= span.left) span = sp;
+						else UnionRect(&span, &span, &sp);
+					}
+					// No usable span (the first frames after an edit): the whole plot
+					// rectangle, which is what this used to cost every tick.
+					if (span.right <= span.left) span = cr;
+					RECT clip;
+					if (IntersectRect(&clip, &span, &cr)) {
+						// Put the band's whole travel range back to the resting picture, so
+						// the previous curve's pixels are gone before the next one is drawn.
+						paintAnalyserFull(a, L, cols, clip);
+						if (pr.right <= pr.left) pr = clip;
+						else UnionRect(&pr, &pr, &clip);
+					}
+				}
+				if (pr.right > pr.left && pr.bottom > pr.top) {
+					// Two ticks can land before the paint does, so the requested
+					// rectangle accumulates rather than the second replacing the
+					// first - otherwise the earlier band would never be shown.
+					if (a.patchPrimed) UnionRect(&pr, &pr, &a.patchRect);
+					a.patchRect = pr;
+					a.patchPrimed = true;
+					InvalidateRect(a.hwnd, &a.patchRect, FALSE);
+				}
+			}
+		}
+
+		// Now that this frame is decided: how soon is the next one worth waking for?
+		//
+		// Anything moving, a pending write and the footer counter all want the fast
+		// interval. Otherwise the analyser sets the pace while it has something to
+		// draw, and with nothing to draw the timer has no reason to wake more than
+		// ten times a second.
+		// A restore or a click arrives as a burst of messages, and each one asks for the
+		// fast interval; without this a window restore flapped 10/100 ms ten times in a
+		// row. Anything within a quarter second of the last input keeps the fast rate.
+		const bool recentInput = a.lastInputMs != 0 && (GetTickCount64() - a.lastInputMs) < 250;
+		// `curveValid` is deliberately NOT in this test. A dynamic band invalidates the
+		// curve layer on every analyser tick, so including it pinned the timer at the
+		// animation interval for as long as the music played: measured 100 repaints a
+		// second where the analyser's own rate is 30, and 36% of a core with three
+		// dynamic bands (6% with the meters off). The curve layer only needs rebuilding
+		// as often as the spectrum moves, which is what kTimerSpectrumMs is for; a
+		// genuinely stale backdrop still asks for the fast rate, because that one also
+		// means the window is being resized or re-created.
+		const bool busy = dragging || a.dirty || counting || !a.cacheValid ||
+		                  a.islandSliding || a.dynWingGrowing || a.popupAnimating || recentInput;
+		// Not "the picture is off": a hidden spectrum still runs while a band is dynamic,
+		// and the timer has to keep the analyser pace for it.
+		const bool quiet = !analyserWanted(a) || a.spectrum.silentMs() > kSpectrumQuietMs;
+		setTimerInterval(a, busy ? kTimerAnimMs : (quiet ? kTimerIdleMs : kTimerSpectrumMs));
+	}
+	return;
+}
+
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	App & a = app();
 
@@ -7172,6 +7587,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	case WM_SIZE: case WM_SETFOCUS: case WM_KILLFOCUS:
 		a.cacheValid = false;
 		a.curveValid = false;
+		++a.curveDropped;          // a dropped layer may not be re-validated by anyone else
 		a.patchValid = false;      // the plot's content is about to be rebuilt
 		// The island is a cache too, and every one of these messages can change what it
 		// shows: a wheel step, a key, a slot switch, a hover, a list opening or closing.
@@ -7188,7 +7604,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	// wake the timer immediately instead of waiting for the end of the current interval,
 	// or an island slide would begin up to 100 ms after the click that moved it.
 	//
-	// Deliberately NOT WM_MOUSEMOVE: SetTimer restarts the countdown, so a pointer moving
+	// Deliberately NOT WM_MOUSEMOVE: arming restarts the countdown, so a pointer moving
 	// faster than the interval would keep pushing the next tick out and the animation it
 	// should be driving would stutter. Hover needs no fast tick - the highlight is painted
 	// on the message itself.
@@ -7209,15 +7625,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		applyDarkTitleBar(hwnd);
 		createControls(a);
 		createPopup(a);    // last: it is owned by this window and never inside it
-		SetTimer(hwnd, kTimerSettle, 25, nullptr);
-		// 10 ms, not 16.
+		// Two periodic timers, the schedule that was measured to be right: the analyser's
+		// own clock (setTimerInterval below) and the writer's trailing edge.
 		//
-		// SetTimer cannot fire between two system clock ticks, and that tick is
-		// 15.625 ms. An interval of 16 is therefore always *past* a tick and always
-		// waits for the next one, which made the repaint timer 31.25 ms - 32 fps - no
-		// matter how cheap a frame was. An interval below one tick lands on the next
-		// tick instead, which is ~64 fps here and the fastest this mechanism goes
-		// without timeBeginPeriod.
+		// 10 ms, not 16. The timer cannot fire between two system clock ticks, and that
+		// tick is 15.625 ms, so an interval of 16 is always *past* a tick and always
+		// waits for the next one: that made the rate 31.25 ms - 32 fps - no matter how
+		// cheap a frame was. An interval below one tick lands on the next tick instead,
+		// which is ~64 fps here and the fastest this mechanism goes without
+		// timeBeginPeriod.
+		//
+		// A drag is NOT left to these: wndProc runs the same tick from WM_MOUSEMOVE while
+		// the pointer holds something. See the tick block near the top.
+		SetTimer(hwnd, kTimerSettle, 25, nullptr);
 		SetTimer(hwnd, kTimerRepaint, a.timerMs, nullptr);
 		return 0;
 
@@ -7295,294 +7715,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		return 0;
 	}
 
+
 	case WM_TIMER:
-		if (wp == kTimerRepaint) {
-			// Nothing on screen to keep up to date while the window is minimised.
-			//
-			// This is also the fix for a real waste: a minimised window has a 0x0 client,
-			// the static layers cannot be built from it, so cacheValid/curveValid
-			// stayed false, layersStale stayed true and this timer repainted the window
-			// 64 times a second for as long as it stayed minimised - 1.2-6.4% of a core
-			// with nothing on screen at all. Restoring the window sends WM_SIZE, which
-			// rebuilds every layer, so nothing is lost by stopping here.
-			if (IsIconic(a.hwnd)) {
-				setTimerInterval(a, kTimerMinimisedMs);
-				return 0;
-			}
-			if (a.sizeLogDue && GetTickCount64() >= a.sizeLogDue) {
-				a.sizeLogDue = 0;
-				logLayout(a);
-			}
-			// Repaint only while something on screen is actually changing.
-			//
-			// This used to fire whenever a node was merely HOVERED, on the
-			// assumption that the hover glow animates. It does not: the glow is a
-			// constant-alpha brush, so a cursor resting on a node repainted a
-			// pixel-identical frame 30 times a second for as long as it stayed
-			// there. One repaint measures 3.5 ms at 1000x700 and 4.4 ms at
-			// 1400x900, so that was 10-13% of a core, indefinitely, to redraw a
-			// picture that was not moving. Measured, not assumed - see
-			// tools\soak_probe.ps1.
-			//
-			// Removing hover from the condition costs nothing visually. The
-			// highlight appears and disappears on time because the transition
-			// itself invalidates, in onMouseMove.
-			//
-			// What genuinely animates is the footer's "wrote ... ms ago" counter,
-			// and only for the kFooterCounterMs it is shown. Once that expires
-			// and no drag is in progress, the window settles and this timer does
-			// nothing at all - which is what keeps an unattended EzEQ off the CPU.
-			//
-			// `dirty` is in here as a safety net: a write that keeps failing
-			// leaves dirty set, and the footer says "pending" while that lasts.
-			// That is a state worth showing, and it is bounded by the retry
-			// throttle rather than by anything the user does.
-			const bool dragging = a.dragNode || a.activeKnob >= 0 || a.dragOutSlider;
-			const bool counting = a.lastWriteMs != 0 &&
-			                      (GetTickCount64() - a.lastWriteMs) < kFooterCounterMs;
-			// The analyser is the one thing allowed to repaint without the user
-			// touching anything. Its tick runs the FFT and reports whether the picture
-			// moved; silence means no repaint at all.
-			//
-			// It runs on its own, slower clock - see kSpectrumIntervalMs. Everything
-			// else on this tick (the island slide, the list's open animation, the
-			// footer's counter) still runs at the timer's rate.
-			const ULONGLONG nowTick = GetTickCount64();
-			bool spectrumChanged = false;
-			// When the timer is already running at the analyser's own rate, every tick IS a
-			// frame: gating on time again only lets timer jitter drop every third one (it ran
-			// at 22 fps instead of 30 and nobody could see why).
-			const bool specDue = (a.timerMs <= kTimerSpectrumMs) ||
-			                     (nowTick - a.lastSpectrumMs >= kSpectrumIntervalMs);
-			if (specDue) {
-				a.lastSpectrumMs = nowTick;
-				spectrumChanged = spectrumTick(a);
-			}
-
-			// The island slides towards its target on the same tick as everything else:
-			// one timer, one place where a frame is decided. A quarter of the remaining
-			// distance per tick lands a 200 px move in about 120 ms at this tick rate -
-			// fast enough to read as a movement, slow enough that the eye can follow it.
-			// One timer, one place where a frame is decided: the island's slide and the list's
-			// open animation are both stepped here, by a fixed fraction of what is left.
-			islandTick(a);
-			islandGrowTick(a);
-			popupTick(a);
-
-			// Which of the two kinds of frame this is.
-			//
-			// A stale layer means an edit or a resize landed on it and anything on
-			// screen may have moved, so the frame has to be the whole window. A
-			// spectrum tick moves only the silhouette, so the analyser composites just
-			// the rows that changed and asks for exactly their rectangle - the paint
-			// that follows is then a copy. See the comment block above
-			// paintAnalyserColumn for why that is the frame path, not an optimisation.
-
-			// A stale curve layer on its own only concerns the plot and the island.
-			//
-			// The whole-window repaint below is right for a drag, a write and the footer
-			// counter - those touch rows anywhere in the window. But while the meters are
-			// moving, the curve layer is stale on every analyser tick, and repainting the
-			// header, the footer and the output slider thirty times a second for a curve
-			// that lives in the plot is work nobody asked for. (The invalidate is clipped by
-			// what is asked for here; the paint itself is already limited to the update
-			// rectangle.)
-			if (dragging || a.dirty || counting || !a.cacheValid) {
-				InvalidateRect(hwnd, nullptr, FALSE);
-			} else if (a.curveValid == false) {
-				RECT rc; GetClientRect(hwnd, &rc);
-				const Layout L = computeLayout(rc);
-				RECT u = curveRect(L, rc.right, rc.bottom);
-				const RECT ib = islandPaintBounds(a);
-				if (ib.right > ib.left) UnionRect(&u, &u, &ib);
-				InvalidateRect(hwnd, &u, FALSE);
-			} else if (spectrumChanged || a.meterMoved) {
-				RECT rc; GetClientRect(hwnd, &rc);
-				const Layout L = computeLayout(rc);
-				// Members, not locals: analyserPoints clears them at entry, so the capacity is
-				// reused and a tick allocates nothing. Locals cost a reallocation plus a fill of
-				// roughly 40 KB thirty times a second, for as long as music plays.
-				std::vector<double> & xs = a.tickXs, & yFill = a.tickYF, & yHold = a.tickYH;
-				if (!analyserPoints(a, L, xs, yFill, yHold)) {
-					// The spectrum PICTURE is off but a dynamic band still needs the frame: there
-					// is no analyser geometry to composite with, so the region is asked for
-					// directly and the ordinary paint restores it from the cache (a bare plot)
-					// before drawing the live curve on top.
-					//
-					// The region is the band's own travel (liveSpan), not the whole curve
-					// rectangle. Asking for the whole rectangle meant a full-plot recomposite on
-					// every meter tick - measured 13.4-13.6% of a core with the spectrum off,
-					// against 3.8% with it on, i.e. hiding the spectrum cost 3.5x MORE than
-					// showing it. The live curve cannot move outside its travel, so the span is
-					// the only place the previous frame's curve has to be erased.
-					if (a.meterMoved) {
-						a.meterMoved = false;
-						const RECT cr = curveRect(L, rc.right, rc.bottom);
-						RECT span = { 0, 0, 0, 0 };
-						const int nb = livePoints(a.model.state());
-						for (int b = 0; b < nb; ++b) {
-							const Band & bd = a.model.state().bands[b];
-							if (!bd.enabled || !bd.dynOn) continue;
-							const RECT sp = a.liveSpan[b];
-							if (sp.right <= sp.left || sp.bottom <= sp.top) continue;
-							if (span.right <= span.left) span = sp;
-							else UnionRect(&span, &span, &sp);
-						}
-						// No usable span (the first frames after an edit, or a curve layer that
-						// has not been rebuilt): the whole plot rectangle is the safe answer.
-						if (span.right <= span.left) span = cr;
-						RECT u;
-						if (IntersectRect(&u, &span, &cr) && u.right > u.left && u.bottom > u.top)
-							InvalidateRect(hwnd, &u, FALSE);
-					}
-				} else {
-					AnalyserCols & cols = a.tickCols;
-					analyserColumns(L.graph, xs, yFill, yHold, cols);
-					// The band the analyser silhouette moved in, already composited into the
-					// frame by patchAnalyser. Its bounding box is what the paint asks for:
-					// the parts of the box that were not composited are unchanged pixels, and
-					// the per-frame marks restore what they cover (see restoreMarkBoxes).
-					RECT pr = patchAnalyser(a, L, cols);
-					if (a.meterMoved) {
-						// The drawn curve moved, so every pixel of the previous one has to be
-						// restored - but only inside the band's span, which is the only place
-						// the two curves differ (App::liveSpan).
-						//
-						// Skipping this is what made the first version of the x-range change
-						// smear: each frame's curve was drawn over the last one and thirty
-						// seconds of offsets stacked into a fan.
-						a.meterMoved = false;
-						const RECT cr = curveRect(L, rc.right, rc.bottom);
-						RECT span = { 0, 0, 0, 0 };
-						const int nb = livePoints(a.model.state());
-						for (int b = 0; b < nb; ++b) {
-							const Band & bd = a.model.state().bands[b];
-							if (!bd.enabled || !bd.dynOn) continue;
-							const RECT sp = a.liveSpan[b];
-							if (sp.right <= sp.left || sp.bottom <= sp.top) continue;
-							if (span.right <= span.left) span = sp;
-							else UnionRect(&span, &span, &sp);
-						}
-						// No usable span (the first frames after an edit): the whole plot
-						// rectangle, which is what this used to cost every tick.
-						if (span.right <= span.left) span = cr;
-						RECT clip;
-						if (IntersectRect(&clip, &span, &cr)) {
-							// Put the band's whole travel range back to the resting picture, so
-							// the previous curve's pixels are gone before the next one is drawn.
-							paintAnalyserFull(a, L, cols, clip);
-							if (pr.right <= pr.left) pr = clip;
-							else UnionRect(&pr, &pr, &clip);
-						}
-					}
-					if (pr.right > pr.left && pr.bottom > pr.top) {
-						// Two ticks can land before the paint does, so the requested
-						// rectangle accumulates rather than the second replacing the
-						// first - otherwise the earlier band would never be shown.
-						if (a.patchPrimed) UnionRect(&pr, &pr, &a.patchRect);
-						a.patchRect = pr;
-						a.patchPrimed = true;
-						InvalidateRect(hwnd, &a.patchRect, FALSE);
-					}
-				}
-			}
-
-			// Now that this frame is decided: how soon is the next one worth waking for?
-			//
-			// Anything moving, a pending write and the footer counter all want the fast
-			// interval. Otherwise the analyser sets the pace while it has something to
-			// draw, and with nothing to draw the timer has no reason to wake more than
-			// ten times a second.
-			// A restore or a click arrives as a burst of messages, and each one asks for the
-			// fast interval; without this a window restore flapped 10/100 ms ten times in a
-			// row. Anything within a quarter second of the last input keeps the fast rate.
-			const bool recentInput = a.lastInputMs != 0 && (GetTickCount64() - a.lastInputMs) < 250;
-			// `curveValid` is deliberately NOT in this test. A dynamic band invalidates the
-			// curve layer on every analyser tick, so including it pinned the timer at the
-			// animation interval for as long as the music played: measured 100 repaints a
-			// second where the analyser's own rate is 30, and 36% of a core with three
-			// dynamic bands (6% with the meters off). The curve layer only needs rebuilding
-			// as often as the spectrum moves, which is what kTimerSpectrumMs is for; a
-			// genuinely stale backdrop still asks for the fast rate, because that one also
-			// means the window is being resized or re-created.
-			const bool busy = dragging || a.dirty || counting || !a.cacheValid ||
-			                  a.islandSliding || a.dynWingGrowing || a.popupAnimating || recentInput;
-			// Not "the picture is off": a hidden spectrum still runs while a band is dynamic,
-			// and the timer has to keep the analyser pace for it.
-			const bool quiet = !analyserWanted(a) || a.spectrum.silentMs() > kSpectrumQuietMs;
-			setTimerInterval(a, busy ? kTimerAnimMs : (quiet ? kTimerIdleMs : kTimerSpectrumMs));
-			return 0;
-		}
-		if (wp == kTimerSettle) {
-			// Rate limited, not suppressed.
-			//
-			// The rule used to be "only once the user has actually stopped, not
-			// merely paused between two mouse-moves", gated on 1200 ms of no
-			// mouse movement. A drag never satisfies that, so a drag wrote the
-			// file zero times: the audio stayed at whatever the curve was when
-			// the drag began, until 1.2 s after it ended. That is the entire
-			// reported latency, and it was ours, not Equalizer APO's.
-			//
-			// Equalizer APO reloads its whole configuration whenever a file in
-			// its config directory changes, measured at 5.65-6.19 ms. The
-			// correct response to that number is a floor on the interval between
-			// writes - see kWriteThrottleMs - because the reload is affordable
-			// at ~14 Hz and the alternative is not hearing anything at all.
-			//
-			// Two conditions, and the second one matters:
-			//   * the throttle, so a fast drag cannot queue up reloads;
-			//   * the idle term, so the final position is always written even if
-			//     the throttle happened to reject the last edit of the drag.
-			if (a.dirty) {
-				const ULONGLONG now = GetTickCount64();
-				const bool throttledOk = (now - a.lastWriteMs) >= kWriteThrottleMs;
-				const bool settled     = (now - a.lastEditMs) >= kSettleIdleMs;
-				if (throttledOk || settled) {
-					// The stamp is taken whether the write succeeded or not.
-					//
-					// A failure has to back off exactly like a success, or a config
-					// file that cannot be written turns into a retry at the settle
-					// timer's 25 ms - forty attempts a second, each one opening,
-					// writing and closing a temporary file. `dirty` deliberately
-					// stays set on failure so the footer can say "pending" and the
-					// next tick tries again, but at the throttle interval rather
-					// than at the tick rate.
-					const bool wrote = writeConfig(a);
-					a.lastWriteMs = now;
-					if (!wrote) {
-						// A write that fails is otherwise invisible: the footer says
-						// "pending", `dirty` stays set, and nothing anywhere says WHY.
-						// That is what a stuck pending looked like from outside - the
-						// timer pinned at its animation interval for as long as the
-						// state could not be written, no line in the log, and a config
-						// file that silently described an older curve than the window.
-						//
-						// The first failure of a streak is logged with GetLastError and
-						// the streak's length when it ends, so a transient sharing
-						// violation and a permanently unwritable file look different.
-						const ULONGLONG since = a.lastEditMs;
-						static int failStreak = 0;
-						static uint32_t failErr = 0;
-						if (failStreak == 0) {
-							failErr = apoStatus().lastError.load(std::memory_order_relaxed);
-							logLine("apo: write FAILED (first of a streak) err=%u after %llu ms of edits",
-							        failErr, (unsigned long long)(since ? now - since : 0));
-						}
-						++failStreak;
-						// Back off to a second while it keeps failing: still recovers on its
-						// own if the lock clears, without holding the timer at 10 ms forever.
-						if (failStreak >= 6) a.lastWriteMs = now - kWriteThrottleMs + 1000;
-					} else {
-						static int failStreak = 0;
-						if (failStreak > 0) {
-							logLine("apo: write recovered after %d failure(s)", failStreak);
-							failStreak = 0;
-						}
-					}
-				}
-			}
-			return 0;
-		}
+		// The window's clock. One entry point for the frame, one for the writer - the
+		// same two things a drag drives from its own mouse moves (see WM_MOUSEMOVE).
+		//
+		// Note what is NOT here: no attempt to compensate for the timer being starved
+		// during a drag. That situation is handled by the drag itself, and trying to make
+		// WM_TIMER reliable was measured to cost more than it was worth - see the tick
+		// block near the top.
+		if (wp == kTimerRepaint) { runTick(a);  return 0; }
+		if (wp == kTimerSettle)  { settleTick(a); return 0; }
 		return 0;
 
 	case WM_MOUSEMOVE:
@@ -7591,6 +7734,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 			TrackMouseEvent(&tme);
 		}
 		onMouseMove(a, POINT{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) }, (int)wp);
+		// While something is being dragged, the drag is the clock.
+		//
+		// This is the whole fix for "the spectrum freezes and the audio does not follow
+		// while I drag": WM_TIMER is never synthesised while a paint is pending, and a
+		// drag always has one (see the tick block near the top). The pointer is already
+		// delivering a message per frame, so the same tick runs from here instead - one
+		// more caller of the one function that decides a frame, not a second clock.
+		//
+		// Nothing is paid when nothing is dragged: isDragging is false and this line is
+		// a handful of comparisons.
+		if (isDragging(a)) runTick(a);
 		return 0;
 
 	case WM_MOUSELEAVE:
@@ -7882,6 +8036,7 @@ void openWindow(const ezeq::SlotSet & initial) {
 	logLine("ui: preset name '%s'", (const char *)a.model.state().name);
 }
 
+
 bool pumpMessages() {
 	MSG msg;
 	while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -7959,6 +8114,7 @@ void closeWindow() {
 void pushState(const ezeq::State & s) {
 	if (!app().hwnd) return;
 	app().model.state() = s;
+	app().meterStructureRev = 0xFFFFFFFFu;   // a different curve: re-attach every meter
 	// Keep the live slot coherent with the model. Without this, a push followed by
 	// a slot switch would write the OLD contents back over the pushed state, and
 	// the pushed curve would vanish the first time the user compared anything.

@@ -1,4 +1,4 @@
-﻿// ez_host.cpp - EzEQ :: process entry point
+// ez_host.cpp - EzEQ :: process entry point
 //
 // What used to be missing entirely: in the foobar2000 build the host owned the
 // process, the message loop, the menu, and the DPI context. Now EzEQ owns all of

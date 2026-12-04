@@ -57,7 +57,14 @@ $WM_LBUTTONUP   = 0x0202
 # Start from a known-empty curve, same reason as ui_probe.ps1: a persisted state
 # would put the first clicks onto existing points and turn this into a drag test
 # of something else.
+#
+# The saved slots are the PERSON'S work, not the probe's. They are kept as bytes and
+# put back when the measurement is done: on 2026-12-04 this probe deleted a user's
+# six-point curve and the loss was only noticed afterwards, which is a far worse
+# outcome than any number this script prints.
 $statePath = Join-Path (Split-Path -Parent $Exe) 'EzEQ.state'
+$stateBackup = $null
+if (Test-Path -LiteralPath $statePath) { $stateBackup = [IO.File]::ReadAllBytes($statePath) }
 Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue
 
@@ -155,6 +162,11 @@ Write-Host ""
 Write-Host "  Preamp lines              : $hasPreamp"
 
 $perSec = $duringDrag / ($dragActualMs / 1000.0)
+
+# Put the person's slots back before anything else can fail. Both exits below are
+# after this point, so the restore is not conditional on the verdict.
+if ($null -ne $stateBackup) { [IO.File]::WriteAllBytes($statePath, $stateBackup) }
+
 Write-Host ""
 if ($errors -eq 0 -and $perSec -ge 5) {
     Write-Host "  RESULT: PASS - the file is rewritten while the mouse is still moving"

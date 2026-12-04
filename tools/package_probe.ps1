@@ -1,24 +1,29 @@
-# package_probe.ps1 - new-install probe for the repacked 0.2.7: extract to an empty
-# folder, load a dynamic state, check the VSTPlugin line points at the package's DLL,
-# and prove the package build is single-instance. Restores the APO config afterwards.
+# package_probe.ps1 - new-install probe: extract the release zip to an empty folder,
+# load a dynamic state, check the VSTPlugin line points at the package's DLL, and
+# prove the package build is single-instance. Restores the APO config afterwards.
+#
+# The zip defaults to the version in src\ez_version.h - the same single source
+# make_package.ps1 reads. It used to be a hard-coded path, which meant a probe run
+# after a version bump silently tested the PREVIOUS package and passed/failed for the
+# wrong build.
 [CmdletBinding()]
 param(
     [string] $Zip = '',
     [string] $BuildDir = ''
 )
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
+if (-not $BuildDir) { $BuildDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'build' }
 if (-not $Zip) {
+    $root = Split-Path -Parent $PSScriptRoot
     $verLine = (Get-Content -LiteralPath (Join-Path $root 'src\ez_version.h') |
                 Select-String -Pattern 'EZEQ_VERSION_STR').Line
-    if ($verLine -match '"([0-9]+\.[0-9]+\.[0-9]+)"') { $Version = $Matches[1] }
+    if ($verLine -match '"([0-9]+\.[0-9]+\.[0-9]+)"') { $ver = $Matches[1] }
     else { throw 'could not read EZEQ_VERSION_STR from src\ez_version.h' }
-    $Zip = Join-Path $root "dist\EzEQ-$Version-win64.zip"
+    $Zip = Join-Path $root ("dist\EzEQ-{0}-win64.zip" -f $ver)
 }
-if (-not $BuildDir) { $BuildDir = Join-Path $root 'build' }
 $zip = (Resolve-Path -LiteralPath $Zip).Path
 $build = (Resolve-Path -LiteralPath $BuildDir).Path
-$out = Join-Path $root ('LOG\package-probe-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$out = Join-Path (Split-Path -Parent $PSScriptRoot) ('LOG\package-probe-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
 function Log([string] $s) { Write-Host $s; Add-Content -LiteralPath $out -Value $s -Encoding UTF8 }
 function Check([string] $what, [bool] $ok, [string] $detail = '') {
     $tag = if ($ok) { 'PASS' } else { 'FAIL' }
@@ -47,7 +52,7 @@ function Close-Gracefully($p) {
 if (Get-Process -Name EzEQ -ErrorAction SilentlyContinue) { throw 'an EzEQ is already running; close it first' }
 $driver = 'C:\Program Files\EqualizerAPO\config\EzEQ.txt'
 $driverBackup = if (Test-Path $driver) { [IO.File]::ReadAllBytes($driver) } else { $null }
-$temp = Join-Path $env:TEMP ('ezeq-newinstall-0.2.7-' + (Get-Date -Format 'HHmmss'))
+$temp = Join-Path $env:TEMP ('ezeq-newinstall-' + [IO.Path]::GetFileNameWithoutExtension($zip) + '-' + (Get-Date -Format 'HHmmss'))
 $p1 = $null; $p2 = $null
 try {
     Log '=== new install from zip ==='

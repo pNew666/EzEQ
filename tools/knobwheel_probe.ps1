@@ -46,6 +46,13 @@ $exeDir   = Split-Path -Parent $Exe
 $logPath  = Join-Path $exeDir 'EzEQ.log'
 $statePath = Join-Path $exeDir 'EzEQ.state'
 
+# Every case starts from an empty curve, so each one deletes the saved slots. Those
+# are the PERSON'S work: keep the bytes and hand them back at the end. (2026-12-04:
+# this class of probe deleted a user's six-point curve and nobody noticed until the
+# next session looked for it.)
+$stateBackup = $null
+if (Test-Path -LiteralPath $statePath) { $stateBackup = [IO.File]::ReadAllBytes($statePath) }
+
 if (-not ('EzEQKnobWheel' -as [type])) {
 Add-Type -TypeDefinition @'
 using System;
@@ -213,7 +220,7 @@ Write-Host ''
 Write-Host '  [0] baseline: one click, no wheel'
 $base = Run-Case -Label 'baseline'
 Write-Host ("    state blob: {0} bytes" -f $base.Length)
-Check 'the state file is a v2 slot set (1928 B)' ($base.Length -eq 1928) "$($base.Length) B"
+Check 'the state file is a v3 slot set (4232 B)' ($base.Length -eq 4232) "$($base.Length) B"
 
 $cases = @(
     @{ name = 'FREQ'; knob = 0; kind = 'mul'; target = [math]::Pow(1.15, 3); ratio = '1.15^3' },
@@ -294,6 +301,9 @@ else {
 }
 
 Stop-EzEQ
+
+# The person's slots go back before the verdict, so both exits restore them.
+if ($null -ne $stateBackup) { [IO.File]::WriteAllBytes($statePath, $stateBackup) }
 
 Write-Host ''
 if ($failures.Count -eq 0) {

@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.2.8 — 2026-12-04
+
+Four fixes on one path: dragging. Nothing else changed, and the cost of an idle or
+playing window is the same as 0.2.7 (measured: 0.24% of one core silent, median 7.34%
+vs 7.58% while playing the same six-point/three-dynamic-band curve).
+
+- **The spectrum and the audio now follow a drag.** Windows delivers `WM_TIMER` only
+  when nothing else is waiting, and a drag always has a frame pending, so during a drag
+  the timer was never delivered at all: zero analyser frames and zero config writes for
+  the whole gesture (measured 0/0/0 over a 2 s drag at 1919x1058). While the pointer
+  holds something the tick is now driven by the drag's own mouse messages; the rest of
+  the time it is the same adaptive timer as before (10/33/100/250 ms) - one function,
+  two callers.
+- **Dragging a dynamic band no longer switches its dynamics off.** The meters were
+  re-attached to their bands on every tick by matching the band's frequency, and a drag
+  changes that frequency on every mouse move, so the band's envelope and its two-second
+  self-reference were thrown away 30-60 times a second. It now re-attaches only when the
+  band array is actually re-ordered (`structureRev`), so a dragged dynamic band keeps
+  tracking: same 40 s drag, offset 0.00 dB / disengaged throughout before, 8.63-9.13 dB /
+  engaged throughout after.
+- **A hard drag no longer leaves the drawn curve behind the point.** The meter update
+  declared the cached curve layer current even though the drag had just changed the
+  model, so the paint skipped rebuilding it. The layer may now only be re-validated
+  while nothing has invalidated it since it was built (`curveBuilt == curveDropped`):
+  a stale-trust counter went from 31 frames to 0 over the same drag.
+- **A point wins over a dynamic band's range handle where the hit areas overlap.** The
+  handle sits 16 px right of the point with the same 11 px radius, and was tested first,
+  so pressing 5-11 px right of a dynamic point started a range drag - the point did not
+  follow and the range moved instead. Pressing +8 px now grabs the point.
 ## 0.2.7 — 2026-12-03
 
 - **Hold to listen**: the headphone button under the X appends a solo section to the
