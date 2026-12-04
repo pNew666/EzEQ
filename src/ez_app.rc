@@ -1,0 +1,55 @@
+// ez_app.rc - the executable's resources.
+//
+// Compiled by rc.exe into build\ez_app.res and handed to the linker with the
+// EzEQ target. This is the ONLY thing that puts an icon in the .exe itself:
+// setting hIcon on the window class gives a running window its icon, but
+// Explorer, the file-properties dialog and the taskbar's pinned shortcut all
+// read the icon out of the PE resources, and a process with no RT_GROUP_ICON
+// gets the generic blank-page icon no matter what its window does.
+//
+// "ASCII only" applies here too, for the same reason as the .ps1 files: the
+// resource compiler reads a BOM-less file as the system ANSI codepage.
+
+#include "ez_res.h"
+#include "ez_version.h"
+
+// The path is resolved through rc.exe's /I search path (tools\build.ps1 passes
+// the icon directory), not relative to this file. That keeps the reference stable
+// no matter what the working directory happens to be when the build runs - which
+// is inherited from whoever invoked the build script.
+IDI_EZEQ_APP ICON "eq_icon.ico"
+
+// Explorer's Details tab, the file-properties dialog, and any script that asks
+// "which build is this file?" read this - not the window. It used to be absent, so
+// the only way to tell two builds apart was to launch one and read the subtitle;
+// a copy that was never installed looked exactly like one that was.
+//
+// Resource id 1 rather than the VS_VERSION_INFO macro: that macro comes from
+// <winver.h>, and this file deliberately includes nothing but its own two headers.
+1 VERSIONINFO
+ FILEVERSION    EZEQ_VERSION_MAJOR, EZEQ_VERSION_MINOR, EZEQ_VERSION_PATCH, EZEQ_VERSION_BUILD
+ PRODUCTVERSION EZEQ_VERSION_MAJOR, EZEQ_VERSION_MINOR, EZEQ_VERSION_PATCH, EZEQ_VERSION_BUILD
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS     0x0L
+ FILEOS        0x40004L      /* VOS_NT_WINDOWS32 */
+ FILETYPE      0x1L          /* VFT_APP */
+ FILESUBTYPE   0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"     /* US English, Unicode */
+        BEGIN
+            VALUE "CompanyName",      "EzEQ"
+            VALUE "FileDescription",  "EzEQ - parametric EQ for Equalizer APO"
+            VALUE "FileVersion",      EZEQ_VERSION_STR
+            VALUE "InternalName",     "EzEQ"
+            VALUE "OriginalFilename", "EzEQ.exe"
+            VALUE "ProductName",      "EzEQ"
+            VALUE "ProductVersion",   EZEQ_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

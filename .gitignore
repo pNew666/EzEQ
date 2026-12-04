@@ -1,0 +1,33 @@
+# Build outputs
+build/
+dist/
+LOG/
+out/
+out_bak/
+out_bak*
+*.exe
+*.dll
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.res
+
+# Local user state
+EzEQ.state
+EzEQ.ini
+EzEQ.log
+EzEQ.log.1
+presets/
+*.fzeq
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors / OS
+.vs/
+*.user
+Thumbs.db
+Desktop.ini
