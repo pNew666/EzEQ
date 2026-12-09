@@ -3,9 +3,10 @@
 ## 0.2.9 — 2026-12-09
 
 One defect fix that only shows on some machines, and three views of the window.
-The cost of an untouched window is unchanged from 0.2.8 (measured: 0.97-1.89% vs
-1.22-1.99% of one core while playing the same six-point/three-dynamic-band curve -
-the two builds sit inside each other's run-to-run spread).
+The cost of an untouched window is unchanged from 0.2.8: on the same six-point,
+three-dynamic-band curve both builds measure in the same 1-2% of one core, and the
+spread between repeated runs of one build is wider than any difference between the
+two.
 
 - **The spectrum now clears when playback stops, on the machines where it did not.**
   The analyser decides "nothing is playing" from the audio it has just read, but the
@@ -24,9 +25,11 @@ the two builds sit inside each other's run-to-run spread).
   control bar - no plot, no spectrum - and stops the loopback capture, which makes it
   the cheapest state this program has: measured 0.03-0.23% of one core against 1-2%
   for the full view, with half the private memory (15.3 MB to 7.3 MB) and fewer handles
-  and GDI objects. Immersive saves almost nothing (1.68-2.12%, same as full): the
-  panel is two cached blits, so hiding it saves drawing, not capture. The view is a
-  preference kept in `EzEQ.ini`; it does not travel with a preset.
+  and GDI objects. Immersive is the same order as full (re-measured medians of three
+  runs each: 1.67% against 1.71%, a 0.04-point difference inside full's own 1.37-3.12
+  spread): the panel is two cached blits plus one small strip, about 50-100 us of a
+  ~3.5 ms frame, so hiding it saves drawing and not capture. The view is a preference
+  kept in `EzEQ.ini`; it does not travel with a preset.
 - **The window can no longer be narrower than the header can draw.** The three view
   buttons take 126 px out of the header's left cluster, which came straight out of the
   A/B/C tabs: at the old 660 px floor each tab was 33 px against a declared minimum of
