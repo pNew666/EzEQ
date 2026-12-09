@@ -76,6 +76,10 @@ private:
 	void readPackets();
 	void analyse();
 	int  binFreq(int i) const;
+	//! Empties the picture: every bin to -120 dBFS and the analyser inactive. The one
+	//! place that decides what "nothing playing" looks like, so the two callers that can
+	//! reach it - a window of silence, and no window at all - cannot disagree.
+	void clearDisplay();
 
 	HANDLE thread_ = nullptr;
 	HANDLE stopEvent_ = nullptr;
@@ -108,6 +112,13 @@ private:
 	std::vector<float> fftImag_;
 	std::vector<float> mag_;
 	bool     buffersReady_ = false;
+	//! The head_ the last analysis was taken at. Written by the UI thread only.
+	//!
+	//! analyse() leaves tail_ one window behind head_ on purpose (see there), so "the
+	//! ring holds a whole window" is true from the first analysis onwards and says
+	//! nothing about whether new audio has arrived. This is the other half of that test:
+	//! no new samples, no analysis.
+	unsigned lastHead_ = 0;
 	float    db_[kBins] = {};
 	float    hold_[kBins] = {};
 	ULONGLONG holdAt_[kBins] = {};

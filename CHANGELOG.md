@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.2.9 — 2026-12-09
+
+One defect fix that only shows on some machines, and three views of the window.
+The cost of an untouched window is unchanged from 0.2.8 (measured: 0.97-1.89% vs
+1.22-1.99% of one core while playing the same six-point/three-dynamic-band curve -
+the two builds sit inside each other's run-to-run spread).
+
+- **The spectrum now clears when playback stops, on the machines where it did not.**
+  The analyser decides "nothing is playing" from the audio it has just read, but the
+  analysis pass keeps one window of history so the frame rate does not drop, and the
+  "is there a whole window?" test was therefore true from the first analysis onwards.
+  A device that stops delivering packets - a laptop codec that idles its loopback, a
+  USB DAC that suspends, a Bluetooth headset that parks the link when playback pauses -
+  had that same window re-analysed every frame: the stale samples still looked like
+  music, the picture stayed, and nothing ever cleared it. The test is now "did new
+  samples arrive", and when they do not the picture falls back to empty on the clock
+  rather than waiting for audio that may never come. A capture stream whose device
+  goes away is reopened instead of being left dead.
+- **Three views: full, immersive, minimal.** Three buttons in the control bar, left of
+  the preset dropdown; the live one is lit and hovering explains it. Immersive hides
+  the floating band panel and the dynamic EQ panel beside it. Minimal keeps only the
+  control bar - no plot, no spectrum - and stops the loopback capture, which makes it
+  the cheapest state this program has: measured 0.03-0.23% of one core against 1-2%
+  for the full view, with half the private memory (15.3 MB to 7.3 MB) and fewer handles
+  and GDI objects. Immersive saves almost nothing (1.68-2.12%, same as full): the
+  panel is two cached blits, so hiding it saves drawing, not capture. The view is a
+  preference kept in `EzEQ.ini`; it does not travel with a preset.
+- **The window can no longer be narrower than the header can draw.** The three view
+  buttons take 126 px out of the header's left cluster, which came straight out of the
+  A/B/C tabs: at the old 660 px floor each tab was 33 px against a declared minimum of
+  40. The floor is now 700 px, recomputed from the header geometry.
+
 ## 0.2.8 — 2026-12-04
 
 Four fixes on one path: dragging. Nothing else changed, and the cost of an idle or

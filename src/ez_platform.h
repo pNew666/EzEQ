@@ -26,10 +26,18 @@ std::wstring exePath();
 //! is not redundant - without it a hand-edited or stale ini could reopen the
 //! window smaller than the header geometry can draw.
 //!
-//! The floor exists because the header has to hold a wordmark, the preset
-//! dropdown, three buttons and the three A/B/C tabs in a single row. Below about
-//! this width the tabs would be narrower than the letters in them.
-constexpr int kMinWindowW = 660;
+//! The floor exists because the header has to hold a wordmark, the three view
+//! buttons, the preset dropdown, the four icon buttons and the three A/B/C tabs in
+//! a single row, and below it the tabs would be narrower than the letters in them.
+//!
+//! It was 660 when the row held three buttons fewer. The three view buttons added
+//! 126 px to the left cluster, which comes straight out of the tabs' share: at 660
+//! each tab was 33 px against a kSlotTabMinW of 40, so the floor no longer meant
+//! what its comment said. The number below is that floor recomputed - left cluster
+//! 398 + dropdown minimum 120 + 4 px inset + three tabs at their minimum 120 + the
+//! two side margins - plus the 16 px a default frame adds, and rounded up so the
+//! margin is not zero on a machine whose frame is a pixel wider.
+constexpr int kMinWindowW = 700;
 constexpr int kMinWindowH = 480;
 
 //! Directory containing the running executable, with no trailing backslash.
@@ -73,6 +81,12 @@ void windowPosSave(int x, int y);
 //! highs). Same absent-key handling as above.
 bool iniLoadWideHighs(bool def);
 void iniSaveWideHighs(bool on);
+
+//! Reads/writes the window's view mode from EzEQ.ini. `count` is how many modes exist,
+//! so this file never has to know what they are: a value outside 0..count-1 is treated
+//! as absent and `def` comes back, exactly like a missing key.
+int  iniLoadViewMode(int def, int count);
+void iniSaveViewMode(int mode);
 
 //! Finds Equalizer APO's config directory.
 //!

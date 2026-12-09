@@ -1,4 +1,4 @@
-﻿// ez_spectrum.cpp - WASAPI loopback capture + FFT for the EzEQ analyser.
+// ez_spectrum.cpp - WASAPI loopback capture + FFT for the EzEQ analyser.
 //
 // Threading: one capture thread owns every COM object (it is the only thread
 // that initialises COM for this work, and it uses the MTA so nothing needs
@@ -115,6 +115,17 @@ bool Spectrum::start()
 {
 	ensureBuffers();
 	if (running_.load()) return true;
+	// A previous stop() that timed out left its thread running: that thread still owns
+	// every COM member, so this one must not be created on top of it. It is already
+	// leaving (running_ is false), so this waits for it rather than for a device.
+	if (thread_) {
+		if (WaitForSingleObject(thread_, 5000) != WAIT_OBJECT_0) {
+			wcscpy_s(error_, L"the previous capture thread is still stopping");
+			return false;
+		}
+		CloseHandle(thread_);
+		thread_ = nullptr;
+	}
 	if (!readyEvent_) readyEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	if (!stopEvent_)  stopEvent_  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	if (!wakeEvent_)  wakeEvent_  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -123,6 +134,7 @@ bool Spectrum::start()
 	openResult_.store(-1);
 	head_.store(0);
 	tail_.store(0);
+	lastHead_ = 0;
 	active_ = false;
 	everHadSignal_ = false;
 	lastSignalMs_ = 0;
@@ -149,9 +161,18 @@ void Spectrum::stop()
 	running_.store(false);
 	if (stopEvent_) SetEvent(stopEvent_);
 	if (thread_) {
-		WaitForSingleObject(thread_, 3000);
-		CloseHandle(thread_);
-		thread_ = nullptr;
+		if (WaitForSingleObject(thread_, 3000) == WAIT_OBJECT_0) {
+			CloseHandle(thread_);
+			thread_ = nullptr;
+		}
+		// Timed out: the capture thread is still inside a blocking WASAPI call - a device
+		// that was taken exclusively, a Bluetooth link that is parking, a driver that is
+		// slow to answer - and it still owns every COM member. Closing the handle here
+		// would leave that thread running with no way to wait for it, and the next start()
+		// would put a second capture thread on the same members: two threads releasing the
+		// same interfaces. So the handle stays open and stays in thread_, and start() waits
+		// for it instead of spawning over it. The thread leaves its loop on its own as soon
+		// as the blocking call returns, because running_ is already false.
 	}
 }
 
@@ -293,7 +314,16 @@ void Spectrum::readPackets()
 	if (!capture_) return;
 	IAudioCaptureClient * cap = static_cast<IAudioCaptureClient *>(capture_);
 	UINT32 packet = 0;
-	while (SUCCEEDED(cap->GetNextPacketSize(&packet)) && packet) {
+	for (;;) {
+		// A failure here is the device telling us it is gone - invalidated, or its format
+		// changed under us. Swallowing it left a stream that never delivers another packet
+		// and never reopens either: client_ is still non-null, so run()'s reopen branch
+		// never runs, and the analyser sits there with a stale picture.
+		if (FAILED(cap->GetNextPacketSize(&packet))) {
+			closeStream();
+			return;
+		}
+		if (!packet) break;
 		BYTE * data = nullptr;
 		UINT32 frames = 0;
 		DWORD flags = 0;
@@ -355,7 +385,7 @@ bool Spectrum::poll()
 	if (!running_.load()) return false;
 	const ULONGLONG now = nowMs();
 
-	// At most one analysis per call, and only once a whole window of audio has
+	// At most one analysis per call, and only when a whole window of NEW audio has
 	// arrived.
 	//
 	// There is deliberately no second rate limit here. The only caller is the
@@ -363,9 +393,20 @@ bool Spectrum::poll()
 	// period sat in front of it and, being 16 ms against a 15.625 ms clock tick,
 	// silently dropped every other frame - 40 repaints a second against 63 timer
 	// ticks, measured 2026-11-30, with the frame itself down to 1.03 ms.
+	//
+	// "New" is the head having MOVED, not merely the ring holding a window: analyse()
+	// leaves tail_ one window behind head_ on purpose, so `h - t >= fftN_` is true from
+	// the first analysis onwards and says nothing about whether the device delivered
+	// anything since. Without the head test, an endpoint that stops sending packets -
+	// a laptop codec that idles its loopback, a USB DAC that suspends, a Bluetooth
+	// headset that parks the link when playback pauses - had the same window
+	// re-analysed every frame: the peak stayed above the silence threshold,
+	// lastSignalMs_ was refreshed forever, and a paused player kept its last picture
+	// on screen for good instead of falling back to empty.
 	const unsigned h = head_.load(std::memory_order_acquire);
 	const unsigned t = tail_.load(std::memory_order_relaxed);
-	if (h - t >= unsigned(fftN_)) {
+	if (h != lastHead_ && h - t >= unsigned(fftN_)) {
+		lastHead_ = h;
 		const bool wasActive = active_;
 		analyse();
 		lastFftMs_ = now;
@@ -376,13 +417,22 @@ bool Spectrum::poll()
 		return false;
 	}
 
-	// No fresh audio: let the hold decay, and report the transition to idle
-	// once so the caller can stop repainting.
+	// No new samples: nothing to analyse, and the picture has to come down on the clock
+	// rather than on the audio, because the audio may never arrive again. This is the
+	// branch a device that stops delivering packets lands in, and the reason it clears
+	// the bins itself instead of only dropping `active_`: the UI asks nothing but db()
+	// and hold(), so a picture left in the arrays would stay on screen.
 	if (active_ && lastSignalMs_ && now - lastSignalMs_ > kActiveHoldMs) {
-		active_ = false;
+		clearDisplay();
 		return true;
 	}
 	return false;
+}
+
+void Spectrum::clearDisplay()
+{
+	active_ = false;
+	for (int i = 0; i < kBins; ++i) { db_[i] = -120.f; hold_[i] = -120.f; }
 }
 
 void Spectrum::analyse()
@@ -422,8 +472,7 @@ void Spectrum::analyse()
 		const ULONGLONG idleNow = nowMs();
 		const bool fading = active_ && lastSignalMs_ && idleNow - lastSignalMs_ <= kActiveHoldMs;
 		if (peakDb_ <= kSilenceDb && !fading) {
-			active_ = false;
-			for (int i = 0; i < kBins; ++i) { db_[i] = -120.f; hold_[i] = -120.f; }
+			clearDisplay();
 			return;
 		}
 	}

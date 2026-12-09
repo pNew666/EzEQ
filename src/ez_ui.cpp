@@ -341,6 +341,26 @@ const int kHeaderGap       = 6;
 //! numbers - and the 120 px this frees is exactly what the preset dropdown was
 //! short of.
 const int kHeaderBtnW      = 34;
+
+// ---------------------------------------------------------------------------
+// The three views of the window.
+//
+// Full is everything. Immersive drops the floating band island and the dynamic wing
+// beside it, leaving the plot and the spectrum. Minimal drops the plot as well and
+// keeps the control bar - which is why it is also the cheapest thing this window can
+// be: no capture stream, no FFT, no curve layer, nothing below the header to paint.
+//
+// They are one radio group rather than three independent switches: exactly one is live,
+// and the live one is lit. The mode is a view preference, so it is remembered in
+// EzEQ.ini next to the window size rather than in the preset.
+// ---------------------------------------------------------------------------
+enum ViewMode { ViewFull = 0, ViewImmersive = 1, ViewMinimal = 2 };
+const int kViewModeCount = 3;
+//! One width for the three mode buttons: the same chip as the icon buttons beside the
+//! dropdown, so the header reads as one row of controls rather than two families.
+const int kModeBtnW = kHeaderBtnW;
+//! Client height of the minimal view: the margin, the control bar, the margin.
+const int kMinimalClientH = kMargin * 2 + kHeaderH;
 //! Bounds on the dropdown's width. The floor keeps it usable when the window is
 //! small; the ceiling stops it eating the bar again on a wide one.
 const int kPresetComboMinW = 120;
@@ -605,6 +625,7 @@ Layout computeLayout(const RECT & client) {
 //! dead button and sends you looking in the wrong file.
 struct HeaderGeom {
 	RECT preset;
+	RECT mode[kViewModeCount];       // the view switch: 0 full, 1 immersive, 2 minimal
 	RECT btn[4];                        // 0 Save, 1 Save As, 2 Delete, 3 Spectrum
 	RECT slot[kSlotCount];
 };
@@ -623,15 +644,27 @@ HeaderGeom headerGeometry(const Layout & L) {
 	if (slotTotal < kSlotTabMinW * kSlotCount) slotTotal = kSlotTabMinW * kSlotCount;
 
 	// Everything the left cluster must spend before the dropdown gets a pixel:
-	// wordmark, the gap after the dropdown, the three buttons and their gaps, and
-	// the 4 px inset before the first tab.
+	// wordmark, the three mode buttons and their gaps, the gap after the dropdown, the
+	// four icon buttons and their gaps, and the 4 px inset before the first tab.
+	//
+	// The mode buttons sit between the wordmark and the dropdown, so the dropdown's
+	// RIGHT edge does not move: it loses the buttons' width off its left end, which is
+	// what "the dropdown shrinks to the right" means at this resolution.
+	const int modeTotal = kModeBtnW * kViewModeCount + kHeaderGap * (kViewModeCount + 1);
 	const int needRight = kHeaderBtnW * 4 + kHeaderGap * 4;
-	const int leftFixed = kHeaderWordmarkW + kHeaderGap + needRight + 4;
+	const int leftFixed = kHeaderWordmarkW + modeTotal + needRight + 4;
 	int comboW = headerW - slotTotal - leftFixed;
 	if (comboW < kPresetComboMinW) comboW = kPresetComboMinW;
 	if (comboW > kPresetComboMaxW) comboW = kPresetComboMaxW;
 
-	int x = L.header.left + kHeaderWordmarkW;
+	int x = L.header.left + kHeaderWordmarkW + kHeaderGap;
+	for (int i = 0; i < kViewModeCount; ++i) {
+		hg.mode[i].left = x;
+		hg.mode[i].right = x + kModeBtnW;
+		hg.mode[i].top = y;
+		hg.mode[i].bottom = y + kHeaderBtnH;
+		x += kModeBtnW + kHeaderGap;
+	}
 	hg.preset.left = x;
 	hg.preset.right = x + comboW;
 	hg.preset.top = y;
@@ -1082,6 +1115,19 @@ struct App {
 	bool    cacheValid = false;
 	//! The capture stream is opened once, lazily, on the first timer tick.
 	bool    spectrumStarted = false;
+	//! Which of the three views is live; see ViewMode. A view preference, so it lives
+	//! here and in EzEQ.ini rather than in State - a preset describes the sound, not
+	//! what the person who loaded it wanted to look at.
+	int     viewMode = ViewFull;
+	//! Index of the mode button under the pointer, or -1. Custom-drawn, so it has no
+	//! hover state of its own and needs one here (same reason as hoverSlot).
+	int     hoverMode = -1;
+	//! The window height to come back to when the minimal view is left, in WINDOW
+	//! pixels. Zero means "nothing remembered", and the default height is used.
+	int     fullWinH = 0;
+	//! Whether the window was maximized when it became a control bar, so leaving the
+	//! minimal view can give that back instead of leaving the user un-maximized.
+	bool    fullWinZoomed = false;
 	//! Set when the edit model has changes the config file does not yet contain.
 	//! Cleared by writeConfig() once it has succeeded.
 	bool dirty = false;
@@ -1278,6 +1324,25 @@ App & app() {
 	static App instance;
 	return instance;
 }
+
+//! True when the island - plate AND wing - is on screen at all.
+//!
+//! Four owners ask this: the layout that places it, the paint that draws it, the hover
+//! that highlights the listen button and the hint that explains it. They used to each ask
+//! `islandOpen`, which is the user's dismissal and says nothing about the view mode: in
+//! the immersive view the plate is not shown while islandOpen is still true, so a hover
+//! test would have found the listen button at the window's origin and painted its hint
+//! there. One predicate, so that cannot happen again.
+bool islandShown(const App & a) { return a.islandOpen && a.viewMode == ViewFull; }
+
+//! True when the window is the control bar and nothing else.
+//!
+//! The counterpart of islandShown for the other end of the scale, and for the same
+//! reason: the minimal view has no plot, no footer, no slider and no analyser, and every
+//! one of those has a "is it there" question of its own. Asked as `viewMode ==
+//! ViewMinimal` in nine places, adding a fourth mode would mean finding all nine; asked
+//! here, it means changing one function.
+bool minimalView(const App & a) { return a.viewMode == ViewMinimal; }
 
 //! Works out where the island should sit and starts the slide towards it.
 void placeIsland(App & a);
@@ -1563,7 +1628,8 @@ void paintShapeGlyph(Graphics & g, int x, int y, int size, int32_t type, const C
 //! read it, and saveas_probe.ps1 locates the button with
 //! FindWindowExW(BUTTON, "Save As") - dropping the caption would break the probe
 //! and, more importantly, the accessibility that the caption was providing.
-enum IconKind { IconSave, IconSaveAs, IconTrash, IconSpectrum };
+enum IconKind { IconSave, IconSaveAs, IconTrash, IconSpectrum,
+                IconViewFull, IconViewImmersive, IconViewMinimal };
 
 //! Traces one icon into a 24x24 box, scaled to `size` at (x, y).
 void paintIcon(Graphics & g, IconKind kind, REAL x, REAL y, REAL size, const Color & c) {
@@ -1613,6 +1679,34 @@ void paintIcon(Graphics & g, IconKind kind, REAL x, REAL y, REAL size, const Col
 		g.DrawLine(&pen, X(9), Y(19.5f), X(22), Y(19.5f));
 		g.DrawLine(&pen, X(22), Y(19.5f), X(18.5f), Y(16.5f));
 		g.DrawLine(&pen, X(22), Y(19.5f), X(18.5f), Y(22.5f));
+	}
+
+	if (kind == IconViewFull || kind == IconViewImmersive || kind == IconViewMinimal) {
+		// One frame, three contents. The outline is the same window in all three; what
+		// is inside it says which view it is. Full has the curve and the floating plate,
+		// immersive keeps the curve and drops the plate, minimal keeps nothing but the
+		// control bar along the top. Reading them as a set is the point - a person who
+		// has seen one has understood the other two.
+		g.DrawRectangle(&pen, RectF(X(3.5f), Y(5.f), 17.f * s, 14.f * s));
+		if (kind == IconViewMinimal) {
+			// The control bar: a filled strip just inside the top edge.
+			SolidBrush b(c);
+			g.FillRectangle(&b, X(5.5f), Y(7.f), 13.f * s, 2.6f * s);
+			return;
+		}
+		// The curve: one polyline across the plot, drawn with the frame's own pen so it
+		// reads as part of the picture rather than as a second glyph inside it.
+		GraphicsPath curve;
+		curve.AddLine(X(6.f), Y(14.f), X(9.5f), Y(10.5f));
+		curve.AddLine(X(9.5f), Y(10.5f), X(13.f), Y(13.f));
+		curve.AddLine(X(13.f), Y(13.f), X(17.5f), Y(9.5f));
+		g.DrawPath(&pen, &curve);
+		if (kind == IconViewFull) {
+			// The floating plate, sitting on the bottom edge where the island docks.
+			SolidBrush b(c);
+			g.FillRectangle(&b, X(8.f), Y(15.2f), 8.f * s, 2.4f * s);
+		}
+		return;
 	}
 
 	if (kind == IconSpectrum) {
@@ -1685,6 +1779,51 @@ void paintIconButton(const DRAWITEMSTRUCT * dis) {
 	// enough that they do not look like buttons with no room for their glyph.
 	const REAL isz = 18.f;
 	paintIcon(g, kind, (w - isz) / 2.f, (h - isz) / 2.f, isz, kAccent);
+}
+
+//! Paints one mode button: the same chip as the icon buttons beside the dropdown, with
+//! the live mode lit.
+//!
+//! Paint rather than a child window, for the reason the A/B/C tabs are paint: these
+//! three are one group with one state, they need a hover the control does not have, and
+//! a child window over the cached header would be a second painter on the same pixels.
+static void paintModeButton(Graphics & g, const RECT & r, int mode, bool live, bool hot) {
+	const REAL w = (REAL)(r.right - r.left);
+	const REAL h = (REAL)(r.bottom - r.top);
+	const REAL rad = 6.f;
+
+	GraphicsPath p;
+	p.AddArc((REAL)r.left + 1.f, (REAL)r.top + 1.f, rad * 2, rad * 2, 180.f, 90.f);
+	p.AddArc((REAL)r.left + w - 1.f - rad * 2, (REAL)r.top + 1.f, rad * 2, rad * 2, 270.f, 90.f);
+	p.AddArc((REAL)r.left + w - 1.f - rad * 2, (REAL)r.top + h - 1.f - rad * 2, rad * 2, rad * 2, 0.f, 90.f);
+	p.AddArc((REAL)r.left + 1.f, (REAL)r.top + h - 1.f - rad * 2, rad * 2, rad * 2, 90.f, 90.f);
+	p.CloseFigure();
+
+	// The live mode is a filled chip, the way the live A/B/C tab is: the group reads as
+	// "one of these" without anyone having to compare three outlines.
+	SolidBrush bg(live ? Color(255, 58, 63, 76)
+	                   : (hot ? Color(255, 41, 44, 53) : Color(255, 30, 33, 40)));
+	g.FillPath(&bg, &p);
+	Pen rim(live ? kAccent : kCtrlEdge, live ? 1.8f : 1.0f);
+	g.DrawPath(&rim, &p);
+
+	static const IconKind kIcon[3] = { IconViewFull, IconViewImmersive, IconViewMinimal };
+	if (mode < 0 || mode >= (int)(sizeof(kIcon) / sizeof(kIcon[0]))) return;
+	const REAL isz = 18.f;
+	// Unlit buttons use the same grey the unlit analyser bars use, so "off" is one
+	// colour across the header rather than two.
+	paintIcon(g, kIcon[mode], (REAL)r.left + (w - isz) / 2.f, (REAL)r.top + (h - isz) / 2.f,
+	          isz, live ? kAccent : Color(255, 96, 100, 112));
+}
+
+//! The three mode buttons, over the cached header.
+//!
+//! Drawn after the cache blit for the same reason the preset field is: the header is in
+//! the static layer, so a chip painted into it would have to invalidate that whole layer
+//! on every hover. Painting them here costs one clip and three small paths.
+static void drawModeButtons(Graphics & g, App & a, const HeaderGeom & hg) {
+	for (int i = 0; i < kViewModeCount; ++i)
+		paintModeButton(g, hg.mode[i], i, a.viewMode == i, a.hoverMode == i);
 }
 
 //! One drawn field: fill, frame, text and the arrow that says it opens a list.
@@ -1919,6 +2058,19 @@ void logLayout(App & a) {
 	        (int)stk.left, (int)stk.top, (int)stk.right, (int)stk.bottom,
 	        -kOutRange, kOutRange);
 
+	// The three mode buttons, in client pixels, and which one is live. Same reason as
+	// every other rectangle here: a probe that re-derives them from the header constants
+	// is a second copy of the layout, and it clicks the wrong pixel the day either moves.
+	{
+		const HeaderGeom hg = headerGeometry(L);
+		for (int i = 0; i < kViewModeCount; ++i) {
+			logLine("ui: mode button %d  client %d,%d..%d,%d%s",
+			        i, (int)hg.mode[i].left, (int)hg.mode[i].top,
+			        (int)hg.mode[i].right, (int)hg.mode[i].bottom,
+			        a.viewMode == i ? "  live" : "");
+		}
+	}
+
 	// The three band controls are paint inside the island now, so they have no window
 	// to ask and their rectangles are island-local. A probe clicks them in the island's
 	// client area, which is why both halves are printed: these coordinates, plus where
@@ -2039,6 +2191,22 @@ int hitTestRangeHandle(App & a, const Layout & L, POINT pt) {
 struct KnobGeom { RECT box; int cxc; int cyc; int radius; };
 
 void knobGeometry(const Layout & L, int index, KnobGeom & out) {
+	// No island, no knobs. `L.panel` is the island's rectangle, so an empty one means
+	// the plate is not on screen - dismissed by the user, or hidden by the immersive and
+	// minimal views. Without this the arithmetic below still produced three boxes at the
+	// window's top-left corner (a zero-width panel clamps to the 60 px minimum), and
+	// every hit test that asks for knob geometry found them there: in the immersive view
+	// a click on empty plot grabbed the FREQ/GAIN/Q of the selected band and dragged it,
+	// and in the minimal view the last twelve rows of the control bar did the same.
+	// Empty boxes make hitTestKnob answer -1 for every point, which is the only answer
+	// that is true for a control that is not drawn.
+	if (L.panel.right <= L.panel.left || L.panel.bottom <= L.panel.top) {
+		out.box = RECT{ 0, 0, 0, 0 };
+		out.radius = 0;
+		out.cxc = out.cyc = 0;
+		return;
+	}
+
 	// One row: the three knobs share the island's width below the control row.
 	//
 	// This used to be a two-column panel - a left block of controls and a knob
@@ -3934,6 +4102,11 @@ static void renderStatic(App & a, const RECT & rc) {
 
 		const Layout L = computeLayout(rc);
 		drawHeader(g, a, L);
+		// The minimal view is the control bar and nothing else, so the plot, its axis
+		// labels, the output slider and the empty-curve hint are not drawn at all - not
+		// drawn and clipped, which is what the shrunken client rectangle would do on its
+		// own, and would still pay for every grid line and every measured label.
+		if (minimalView(a)) return;
 		drawGraph(g, a, L, /*backdrop*/ true, /*curves*/ false);
 		drawOutSlider(g, a, L);
 		drawEmptyHint(g, a, L);
@@ -3998,7 +4171,7 @@ static void drawListenShade(App & a, const Layout & L, const RECT & clip) {
 //! not a second window class. It is drawn after the island, so the analyser patch can only
 //! erase it in frames that then redraw it.
 static void drawListenHint(App & a, const RECT & clip) {
-	if (!a.hoverListen || a.listenBand >= 0 || !a.islandOpen) return;
+	if (!a.hoverListen || a.listenBand >= 0 || !islandShown(a)) return;
 	const wchar_t * text = listenHint(a);
 	if (!text || !text[0]) return;
 	Graphics g(a.frameDc);
@@ -4022,6 +4195,76 @@ static void drawListenHint(App & a, const RECT & clip) {
 		if (x < (REAL)client.left + 4.0f) x = (REAL)client.left + 4.0f;
 		if (y < (REAL)client.top + 4.0f) y = (REAL)client.top + 4.0f;
 	}
+	g.SetClip(Rect(clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top));
+	SolidBrush bg(Color(235, 24, 26, 31));
+	Pen border(Color(255, 62, 66, 76), 1.0f);
+	g.FillRectangle(&bg, x, y, w, h);
+	g.DrawRectangle(&border, x, y, w - 1.0f, h - 1.0f);
+	SolidBrush ink(Color(255, 212, 216, 224));
+	g.DrawString(text, -1, &f, RectF(x + padX, y, w - padX * 2.0f, h), &sf, &ink);
+}
+
+//! The sentence each mode button carries, drawn while the pointer is over it.
+//!
+//! Painted for the reason drawListenHint gives. What differs is where it can go: those
+//! buttons sit in the top bar, so the hint belongs under them - and in the minimal view
+//! the window IS the top bar, so there is nothing under them. There it is drawn inside
+//! the bar, starting just right of the three buttons, and covers the preset field for as
+//! long as the pointer stays. A hint that has to be seen is worth more than the field it
+//! hides, and it is gone the moment the pointer moves.
+static void drawModeHint(App & a, const RECT & clip) {
+	if (a.hoverMode < 0 || a.hoverMode >= kViewModeCount || !a.frameDc) return;
+	static const wchar_t * const kHint[kViewModeCount] = {
+		L"完整模式：浮动面板、动态 EQ 面板、频谱与曲线全部显示",
+		L"沉浸模式：隐藏浮动面板与动态 EQ 面板",
+		L"极简模式：只保留控制条，并停止频谱采集",
+	};
+	// In the minimal view the hint has to live inside the control bar, and the only
+	// free width there is the preset field - the four icon buttons to its right are
+	// real child windows, so anything painted over them is underneath them and the
+	// sentence loses its second half. That field is 120 px at the narrowest, so the
+	// bar gets the mode's name rather than its description; the icon already says
+	// which view it is, and the full sentence is one click away in the other views.
+	static const wchar_t * const kHintShort[kViewModeCount] = {
+		L"完整模式", L"沉浸模式", L"极简模式",
+	};
+	const bool inBar = minimalView(a);
+
+	RECT client;
+	if (!a.hwnd || !GetClientRect(a.hwnd, &client)) return;
+	const HeaderGeom hg = headerGeometry(computeLayout(client));
+	const RECT & br = hg.mode[a.hoverMode];
+	const wchar_t * text = inBar ? kHintShort[a.hoverMode] : kHint[a.hoverMode];
+
+	Graphics g(a.frameDc);
+	g.SetSmoothingMode(SmoothingModeAntiAlias);
+	g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+	FontFamily ff(L"Segoe UI");
+	Font f(&ff, 12.5f, FontStyleRegular, UnitPixel);
+	StringFormat sf;
+	sf.SetFormatFlags(StringFormatFlagsNoWrap);
+	sf.SetAlignment(StringAlignmentNear);
+	sf.SetLineAlignment(StringAlignmentCenter);
+	RectF ext;
+	g.MeasureString(text, -1, &f, PointF(0, 0), &sf, &ext);
+	const REAL padX = 10.0f, h = 25.0f;
+	REAL w = ext.Width + padX * 2.0f;
+
+	REAL x, y;
+	if (!inBar && (REAL)(client.bottom - br.bottom) >= h + 8.0f) {
+		x = (REAL)br.left;                       // room under the bar: the ordinary tooltip
+		y = (REAL)br.bottom + 6.0f;
+	} else {
+		// Inside the bar: start where the preset field starts and stop before the first
+		// icon button, so the box never goes under a child window.
+		x = (REAL)hg.preset.left;
+		const REAL room = (REAL)(hg.btn[0].left - hg.preset.left) - (REAL)kHeaderGap;
+		if (w > room) w = room;
+		y = (REAL)br.top + ((REAL)(br.bottom - br.top) - h) / 2.0f;
+	}
+	if (x + w > (REAL)client.right - 4.0f) x = (REAL)client.right - 4.0f - w;
+	if (x < (REAL)client.left + 4.0f) x = (REAL)client.left + 4.0f;
+
 	g.SetClip(Rect(clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top));
 	SolidBrush bg(Color(235, 24, 26, 31));
 	Pen border(Color(255, 62, 66, 76), 1.0f);
@@ -4354,8 +4597,8 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 		// analyser. islandPaintBounds is the one answer to what the island covers.
 		RECT ov = { 0, 0, 0, 0 };
 		const RECT ib = islandPaintBounds(a);
-		const bool islandHit = a.islandOpen && ib.right > ib.left &&
-		                      IntersectRect(&ov, &pr, &ib) != 0;
+		const bool islandHit = islandShown(a) && ib.right > ib.left &&
+		                       IntersectRect(&ov, &pr, &ib) != 0;
 		if (a.cacheValid && a.curveValid && covered) {
 			// The analyser composites the patch into the frame, which also painted over
 			// the plate where the two overlap. Put the plate back, but only over the
@@ -4377,6 +4620,13 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 			drawLiveCurve(a, Lu, u);
 			paintNodes(a, u);              // the points go above the live curve, always
 			if (islandHit) paintIsland(a, ov);
+			// The two hint boxes hang BELOW the header, so a patch - whose top edge is the
+			// plot's - reaches their lower rows and overwrites them with spectrum pixels.
+			// Nothing else in this path redraws them, so they stayed eaten until the next
+			// whole-window repaint: a tooltip that lost its bottom half for as long as the
+			// music played. They are one box each, so redrawing them here costs nothing.
+			drawListenHint(a, u);
+			drawModeHint(a, u);
 			BitBlt(hdc, u.left, u.top, u.right - u.left, u.bottom - u.top,
 			       a.frameDc, u.left, u.top, SRCCOPY);
 			return;
@@ -4393,14 +4643,19 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 	// that knows whether it changed, so a flag here would have to be a copy of that
 	// knowledge. It was one, and it froze the footer - the "ms ago" counter stopped
 	// counting after the first paint.
+	//
+	// The minimal view shows none of the three layers below the header, so none of them
+	// is built: a preset load in that view would otherwise design every band for a curve
+	// nobody can see and repaint a footer that is not on screen. Leaving the view drops
+	// every cache (see setViewMode), so the first frame back builds them for real.
+	const bool minimal = minimalView(a);
 	if (!a.cacheValid) { renderStatic(a, rc); a.cacheValid = true; }
 	if (!a.curveValid) {
-		renderCurveLayer(a, L);
-		renderNodeLayer(a, L);
+		if (!minimal) { renderCurveLayer(a, L); renderNodeLayer(a, L); }
 		a.curveValid = true;
 		a.curveBuilt = a.curveDropped;   // this layer describes exactly this epoch
 	}
-	if (renderFooterLayer(a, L, W, H)) footPainted = true;
+	if (!minimal && renderFooterLayer(a, L, W, H)) footPainted = true;
 
 	// Bring the frame up to date over the rectangle about to be shown.
 	BitBlt(a.frameDc, u.left, u.top, u.right - u.left, u.bottom - u.top,
@@ -4410,7 +4665,7 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 	// static cache, the fill, the hold line and the curve layer in one pass, so it is
 	// never "draw over what is there" - a patched range and a whole redraw agree.
 	// The geometry is kept, because it is what the next frame diffs against.
-	{
+	if (!minimal) {
 		RECT ov = { 0, 0, 0, 0 };
 		const RECT cr = curveRect(L, W, H);
 		if (IntersectRect(&ov, &cr, &u)) {
@@ -4440,7 +4695,7 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 
 	// The live curve goes on top of the composited plot, after the snapshot and before the
 	// footer/preset/island. It is the only part of the curve that moves with the music.
-	{
+	if (!minimal) {
 		RECT cl;
 		const RECT crLive = curveRect(L, W, H);
 		restoreMarkBoxes(a, L, u);
@@ -4452,24 +4707,36 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 	}
 
 	RECT fb;
-	if (a.footDc && IntersectRect(&fb, &a.footRect, &u)) {
+	if (!minimal && a.footDc && IntersectRect(&fb, &a.footRect, &u)) {
 		BitBlt(a.frameDc, fb.left, fb.top, fb.right - fb.left, fb.bottom - fb.top,
 		       a.footDc, fb.left - a.footRect.left, fb.top - a.footRect.top, SRCCOPY);
 		footShown = true;
 	}
 
-	// The header's preset field, for the same reason as the island below: paint, and it has
-	// to be drawn after the cache blit that would otherwise put its area back to bare header.
+	// The header's preset field and the three mode buttons, for the same reason as the
+	// island below: paint, and they have to be drawn after the cache blit that would
+	// otherwise put their area back to bare header.
 	{
-		RECT fld, dst;
-		fld = headerGeometry(L).preset;
-		if (IntersectRect(&dst, &fld, &u)) {
+		const HeaderGeom hg = headerGeometry(L);
+		RECT dst;
+		if (IntersectRect(&dst, &hg.preset, &u)) {
 			Graphics gf(a.frameDc);
 			gf.SetSmoothingMode(SmoothingModeAntiAlias);
 			gf.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 			gf.SetPixelOffsetMode(PixelOffsetModeHalf);
 			gf.SetClip(Rect(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top));
 			drawPresetField(gf, a);
+		}
+		// Their own clip rather than one Graphics for both: the union of three chips is a
+		// wide rectangle that would re-clip the preset field's text with it.
+		RECT mb = hg.mode[0];
+		for (int i = 1; i < kViewModeCount; ++i) UnionRect(&mb, &mb, &hg.mode[i]);
+		if (IntersectRect(&dst, &mb, &u)) {
+			Graphics gm(a.frameDc);
+			gm.SetSmoothingMode(SmoothingModeAntiAlias);
+			gm.SetPixelOffsetMode(PixelOffsetModeHalf);
+			gm.SetClip(Rect(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top));
+			drawModeButtons(gm, a, hg);
 		}
 	}
 
@@ -4482,14 +4749,16 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 	// outside the plate, so asking g_island "is the island in this frame" answered no for
 	// every frame that contained only the wing - it was invalidated, then never painted.
 	// That is the whole of "the dynamic wing does not appear".
-	if (a.islandOpen) {
+	if (islandShown(a)) {
 		const RECT ib = islandPaintBounds(a);
 		RECT ip;
 		if (ib.right > ib.left && IntersectRect(&ip, &ib, &u)) paintIsland(a, ip);
 	}
 
-	// The listen button's sentence, after the island so it reads as a hint over the plate.
+	// The listen button's sentence, after the island so it reads as a hint over the plate,
+	// and the mode button's, which has to be over everything for the same reason.
 	drawListenHint(a, u);
+	drawModeHint(a, u);
 
 	BitBlt(hdc, u.left, u.top, u.right - u.left, u.bottom - u.top,
 	       a.frameDc, u.left, u.top, SRCCOPY);
@@ -4760,7 +5029,12 @@ void updateDynMeters(App & a) {
 //! They used to be one switch: turning the analyser off stopped the capture stream, and a
 //! dynamic curve then froze at whatever offset it had - a picture that disagreed with the sound
 //! the moment the spectrum was dismissed.
+//!
+//! The minimal view is the third answer, and it is the cheapest: nothing on screen can show
+//! the spectrum or a moving curve, so nothing asks for the stream. The dynamic bands keep
+//! working - that is the plug-in's job inside audiodg, and it never depended on this window.
 static bool analyserWanted(const App & a) {
+	if (minimalView(a)) return false;
 	const State & s = a.model.state();
 	if (s.analysisOn) return true;
 	for (int b = 0, n = livePoints(s); b < n; ++b) {
@@ -4793,6 +5067,91 @@ bool spectrumTick(App & a) {
 	// music came back, and it costs about a tenth of a percent of one core.
 	if (a.spectrum.silentMs() > 10u * 60u * 1000u) a.spectrum.releaseIdleBuffers();
 	return changed;
+}
+
+//! The window height the minimal view needs, in WINDOW pixels: the control bar plus
+//! whatever the frame adds. Asked of the window rather than derived from constants,
+//! because the frame is the system's - it changes with DPI and with the theme.
+static int minimalWindowH(HWND hwnd) {
+	RECT wr, cr;
+	if (!hwnd || !GetWindowRect(hwnd, &wr) || !GetClientRect(hwnd, &cr)) return kMinimalClientH;
+	return kMinimalClientH + ((wr.bottom - wr.top) - (cr.bottom - cr.top));
+}
+
+//! Switches the view. One function, because a view change touches four things that have to
+//! agree with each other: what the island does, whether the capture stream runs, how tall
+//! the window is, and every cached layer.
+//!
+//! The mode is a view preference, so it is remembered in EzEQ.ini next to the window size
+//! and does NOT travel with the preset: a preset describes the sound, and the person who
+//! loads one on a laptop may not want the layout the person who saved it had.
+void setViewMode(App & a, int mode) {
+	if (!a.hwnd || mode < 0 || mode >= kViewModeCount || mode == a.viewMode) return;
+	const int was = a.viewMode;
+	a.viewMode = mode;
+	iniSaveViewMode(mode);
+	logLine("ui: view mode %d -> %d", was, mode);
+
+	// The capture stream is the expensive half of the minimal view: nothing on screen can
+	// show what it produces, so it is stopped rather than left running unobserved.
+	// analyserWanted answers false for that mode, so the tick stops asking for it too.
+	if (mode == ViewMinimal) {
+		a.spectrum.stop();
+		a.spectrumStarted = false;
+	} else if (was == ViewMinimal) {
+		a.spectrumStarted = false;   // reopened lazily on the next tick, if anything wants it
+	}
+
+	if (mode == ViewMinimal) {
+		// Remember the height to come back to, in the geometry the window returns to: a
+		// maximized window's rect is the whole screen, which is not a height worth
+		// restoring. Whether it was maximized is remembered too, because a control bar
+		// cannot be a maximized window and leaving the mode has to give that back - the
+		// alternative is a user who maximizes, clicks through the modes once and finds
+		// their window un-maximized with no way to know why.
+		WINDOWPLACEMENT wp;
+		wp.length = sizeof(wp);
+		if (GetWindowPlacement(a.hwnd, &wp))
+			a.fullWinH = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+		a.fullWinZoomed = IsZoomed(a.hwnd) != FALSE;
+		if (a.fullWinZoomed) ShowWindow(a.hwnd, SW_RESTORE);
+		RECT wr;
+		if (GetWindowRect(a.hwnd, &wr))
+			SetWindowPos(a.hwnd, nullptr, 0, 0, wr.right - wr.left, minimalWindowH(a.hwnd),
+			             SWP_NOMOVE | SWP_NOZORDER);
+	} else if (was == ViewMinimal) {
+		const int h = (a.fullWinH >= kMinWindowH) ? a.fullWinH : kDefaultWinH;
+		// Restored first for the same reason as above, and for a second one: a maximized
+		// window's size is the monitor's, so a SetWindowPos that asked for a height would
+		// be ignored and the bar would stay a bar.
+		if (IsZoomed(a.hwnd)) ShowWindow(a.hwnd, SW_RESTORE);
+		RECT wr;
+		if (GetWindowRect(a.hwnd, &wr))
+			SetWindowPos(a.hwnd, nullptr, 0, 0, wr.right - wr.left, h,
+			             SWP_NOMOVE | SWP_NOZORDER);
+		// Back to maximized, if that is where the window was when it became a bar.
+		if (a.fullWinZoomed) {
+			a.fullWinZoomed = false;
+			ShowWindow(a.hwnd, SW_MAXIMIZE);
+		}
+	}
+
+	// Everything cached describes the old view. The window message that carried the click
+	// already dropped these, but a mode can also be set without a message (startup), and
+	// one switch that cannot forget a case is worth more than a comment about the one that
+	// does.
+	a.cacheValid = false;
+	a.curveValid = false;
+	++a.curveDropped;
+	a.patchValid = false;
+	a.patchPrimed = false;
+	a.islPlateDirty = true;
+	a.islWingDirty = true;
+	// A meter tick from the frame before the switch would otherwise invalidate the old
+	// view's live span on the first frame of the new one.
+	a.meterMoved = false;
+	layoutChildren(a);   // the island follows the mode: in immersive and minimal it must be gone
+	InvalidateRect(a.hwnd, nullptr, FALSE);
 }
 
 // ===========================================================================
@@ -4850,6 +5209,18 @@ int hitTestSlot(const Layout & L, POINT pt) {
 	for (int i = 0; i < kSlotCount; ++i) {
 		const RECT & s = hg.slot[i];
 		if (pt.x >= s.left && pt.x < s.right && pt.y >= s.top && pt.y < s.bottom) return i;
+	}
+	return -1;
+}
+
+//! Which mode button is under the pointer, or -1. The geometry comes from headerGeometry,
+//! which is also what the painter reads, so a chip cannot be drawn in one place and clicked
+//! in another.
+int hitTestMode(const Layout & L, POINT pt) {
+	const HeaderGeom hg = headerGeometry(L);
+	for (int i = 0; i < kViewModeCount; ++i) {
+		const RECT & m = hg.mode[i];
+		if (pt.x >= m.left && pt.x < m.right && pt.y >= m.top && pt.y < m.bottom) return i;
 	}
 	return -1;
 }
@@ -5505,6 +5876,7 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 	const RECT sh = outSliderHit(L);
 	const bool hs = (pt.x >= sh.left && pt.x < sh.right && pt.y >= sh.top && pt.y < sh.bottom);
 	const int hsl = hitTestSlot(L, pt);
+	const int hmode = hitTestMode(L, pt);
 
 	// The listen button's hover state and its hint. The rectangle comes from the island
 	// every move because the island slides with the selected point; a hover change also
@@ -5512,7 +5884,7 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 	// with the pointer.
 	RECT lr = islandListenRect();
 	OffsetRect(&lr, g_island.left, g_island.top);
-	const bool hlisten = a.islandOpen && insideRect(lr, pt);
+	const bool hlisten = islandShown(a) && insideRect(lr, pt);
 	if (hlisten != a.hoverListen) {
 		a.hoverListen = hlisten;
 		a.islPlateDirty = true;
@@ -5521,7 +5893,8 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 		InvalidateRect(a.hwnd, &hint, FALSE);
 	}
 
-	if (hb != a.hoverBand || hk != a.hoverKnob || hs != a.hoverOutSlider || hsl != a.hoverSlot) {
+	if (hb != a.hoverBand || hk != a.hoverKnob || hs != a.hoverOutSlider || hsl != a.hoverSlot ||
+	    hmode != a.hoverMode) {
 		// Logged on transitions only, never per mouse move.
 		//
 		// Hover is what keeps the repaint timer alive, and the timer's cost is a
@@ -5538,6 +5911,7 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 		a.hoverKnob = hk;
 		a.hoverOutSlider = hs;
 		a.hoverSlot = hsl;
+		a.hoverMode = hmode;
 		InvalidateRect(a.hwnd, nullptr, FALSE);
 	}
 }
@@ -5545,7 +5919,11 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 void onLButtonDown(App & a, POINT pt, int mods) {
 	// Touching the graph brings a dismissed panel back: the point under the pointer
 	// is what the panel is for, so asking for the point is asking for the panel.
-	a.islandOpen = true;
+	//
+	// Only in the full view. In the immersive view the plate is hidden by the mode, not
+	// by the user, so recording "the user wants it back" here would change nothing on
+	// screen and then silently bring the plate back when the mode changed.
+	if (a.viewMode == ViewFull) a.islandOpen = true;
 	const RECT rc = [&] { RECT r; GetClientRect(a.hwnd, &r); return r; }();
 	const Layout L = computeLayout(rc);
 	const int n = hitTestNode(a, L, pt);
@@ -5557,6 +5935,13 @@ void onLButtonDown(App & a, POINT pt, int mods) {
 	// a press is enough, no drag and no capture.
 	const int sl = hitTestSlot(L, pt);
 	if (sl >= 0) { switchSlot(a, sl); return; }
+
+	// Everything below is the plot, and the minimal view has no plot: the output slider,
+	// the points, the range handles and "click the empty graph to add a point" all live
+	// in a rectangle this window does not have. Without this the last rows of the
+	// control bar could still reach them - a node's 11 px hit radius reaches up into
+	// the bar - and a click there would edit a curve nobody can see.
+	if (minimalView(a)) return;
 
 	// Output slider first, and not gated on there being a selection: the trim is
 	// a property of the output rather than of a band, and an empty curve is
@@ -5706,6 +6091,8 @@ void onLButtonUp(App & a) {
 }
 
 void onLButtonDblClk(App & a, POINT pt) {
+	// The minimal view has no plot, so it has no points to double-click either.
+	if (minimalView(a)) return;
 	const RECT rc = [&] { RECT r; GetClientRect(a.hwnd, &r); return r; }();
 	const Layout L = computeLayout(rc);
 	const int n = hitTestNode(a, L, pt);
@@ -5723,6 +6110,11 @@ void onLButtonDblClk(App & a, POINT pt) {
 }
 
 void onMouseWheel(App & a, POINT pt, int delta, int mods) {
+	// Nothing below the control bar exists in the minimal view, so the wheel has nothing
+	// to drive. A node's hit radius reaches up into the bar, so without this a scroll
+	// over the last row of the control bar could still change a band's Q.
+	if (minimalView(a)) return;
+
 	const RECT rc = [&] { RECT r; GetClientRect(a.hwnd, &r); return r; }();
 	const Layout L = computeLayout(rc);
 
@@ -5862,6 +6254,10 @@ void onKeyDown(App & a, WPARAM key) {
 	// point at a different band until the button is released. The hold is a couple of
 	// seconds, so swallowing the keys is the least surprising answer.
 	if (a.listenBand >= 0) return;
+	// The minimal view shows no curve, so there is no selected point to nudge and nothing
+	// on screen that would move when an arrow key changed it. Writing the config anyway
+	// would be an edit the user cannot see being made.
+	if (minimalView(a)) return;
 	State & s = a.model.state();
 	// The old guard here was `a.edName == GetFocus()` - arrow keys must not move a
 	// band while the user is typing a preset name. That edit box is gone and the
@@ -6649,7 +7045,17 @@ bool paintedControlClick(App & a, POINT pt) {
 		return true;
 	}
 	RECT rc; GetClientRect(a.hwnd, &rc);
-	const HeaderGeom hg = headerGeometry(computeLayout(rc));
+	const Layout L = computeLayout(rc);
+	const HeaderGeom hg = headerGeometry(L);
+	// The mode buttons come before the preset field: they are the leftmost thing in the
+	// header, and a click that lands on one must not open the list behind it.
+	const int md = hitTestMode(L, pt);
+	if (md >= 0) {
+		logLine("ui: mode button click %d at %d,%d", md, (int)pt.x, (int)pt.y);
+		SetFocus(a.hwnd);
+		setViewMode(a, md);
+		return true;
+	}
 	if (insideRect(hg.preset, pt)) {
 		logLine("ui: preset field click %d,%d", (int)pt.x, (int)pt.y);
 		SetFocus(a.hwnd);
@@ -6936,7 +7342,10 @@ static void drawDynStripLive(App & a, const RECT & clip) {
 //! Two blits and the live readings. This is the whole per-frame cost of an open island while
 //! music plays; the plate, its controls and the wing's chrome are painted once per edit.
 void paintIsland(App & a, const RECT & clip) {
-	if (!a.islandOpen || !a.frameDc) return;
+	if (!islandShown(a) || !a.frameDc) return;
+	// Nothing on screen is the island: do not bring its two surfaces up to date either.
+	// They are rebuilt from the model, and in the immersive view nobody will see them.
+	if (g_island.right <= g_island.left && a.dynWing.right <= a.dynWing.left) return;
 	renderIslandLayers(a);
 
 	if (a.islPlateDc && g_island.right > g_island.left) {
@@ -6987,7 +7396,7 @@ void toggleBandDynamic(App & a, int index) {
 }
 
 bool onIslandControlClick(App & a, POINT pt) {
-	if (!a.islandOpen || g_island.right <= g_island.left) return false;
+	if (!islandShown(a) || g_island.right <= g_island.left) return false;
 	if (!insideRect(g_island, pt)) return false;
 	const POINT ip{ pt.x - g_island.left, pt.y - g_island.top };
 
@@ -7121,7 +7530,7 @@ void placeIsland(App & a) {
 	const Layout L = computeLayout(rc);
 
 	RECT target = { 0, 0, 0, 0 };
-	if (a.islandOpen && hasSelection(s)) {
+	if (islandShown(a) && hasSelection(s)) {
 		const Band & b = s.bands[selIndex(s)];
 		const int nx = (int)freqToX(clampf(b.freq, (float)kFMin, (float)kFMax), L.graph);
 		// Fixed vertically, just above the status line, so it never trades places with the
@@ -7397,7 +7806,10 @@ static void runTick(App & a) {
 		// That is a state worth showing, and it is bounded by the retry
 		// throttle rather than by anything the user does.
 		const bool dragging = isDragging(a);
-		const bool counting = a.lastWriteMs != 0 &&
+		// The counter belongs to the footer, and the minimal view has none: counting
+		// there would repaint the whole window at the animation interval for four
+		// seconds after every write, to update a number that is not on screen.
+		const bool counting = a.viewMode != ViewMinimal && a.lastWriteMs != 0 &&
 		                      (GetTickCount64() - a.lastWriteMs) < kFooterCounterMs;
 		// The analyser is the one thing allowed to repaint without the user
 		// touching anything. Its tick runs the FFT and reports whether the picture
@@ -7674,6 +8086,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		if (mmi) {
 			mmi->ptMinTrackSize.x = kMinWindowW;
 			mmi->ptMinTrackSize.y = kMinWindowH;
+			// The minimal view is the control bar, so its height is not a floor but a
+			// fixed value: a window dragged taller would be a bar with an empty plot
+			// under it, which is the opposite of what the mode is for. The width stays
+			// free - a bar can be as wide as the person wants it.
+			if (minimalView(a)) {
+				const int h = minimalWindowH(hwnd);
+				mmi->ptMinTrackSize.y = h;
+				mmi->ptMaxTrackSize.y = h;
+			}
 		}
 		return 0;
 	}
@@ -7748,8 +8169,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		return 0;
 
 	case WM_MOUSELEAVE:
-		if (a.hoverBand != -1 || a.hoverKnob != -1) {
-			a.hoverBand = -1; a.hoverKnob = -1;
+		if (a.hoverBand != -1 || a.hoverKnob != -1 || a.hoverMode != -1) {
+			a.hoverBand = -1; a.hoverKnob = -1; a.hoverMode = -1;
 			InvalidateRect(hwnd, nullptr, FALSE);
 		}
 		return 0;
@@ -8021,6 +8442,20 @@ void openWindow(const ezeq::SlotSet & initial) {
 			SetWindowPos(a.hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
 		else if (havePos)
 			SetWindowPos(a.hwnd, nullptr, px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+
+		// The view the window was left in. Read here, applied after the size is restored:
+		// the restored size is always the FULL one (closeWindow saves that even from the
+		// minimal view), so it is what leaving the minimal view must come back to.
+		a.viewMode = iniLoadViewMode(ViewFull, kViewModeCount);
+		if (minimalView(a)) {
+			RECT wr;
+			if (GetWindowRect(a.hwnd, &wr)) {
+				a.fullWinH = wr.bottom - wr.top;
+				SetWindowPos(a.hwnd, nullptr, 0, 0, wr.right - wr.left, minimalWindowH(a.hwnd),
+				             SWP_NOMOVE | SWP_NOZORDER);
+			}
+		}
+		logLine("ui: view mode %d at startup", a.viewMode);
 	}
 
 	ShowWindow(a.hwnd, SW_SHOWNORMAL);
@@ -8087,12 +8522,19 @@ void closeWindow() {
 	wp.length = sizeof(wp);
 	if (GetWindowPlacement(a.hwnd, &wp)) {
 		const RECT & nr = wp.rcNormalPosition;
-		windowSizeSave(nr.right - nr.left, nr.bottom - nr.top);
+		// The height saved is always the full one. In the minimal view the window is the
+		// control bar, and remembering that would reopen a bar in the full view - so the
+		// remembered height is the one setViewMode kept for exactly this.
+		const int h = (minimalView(a) && a.fullWinH >= kMinWindowH)
+		            ? a.fullWinH : (nr.bottom - nr.top);
+		windowSizeSave(nr.right - nr.left, h);
 		windowPosSave(nr.left, nr.top);
 	} else {
 		RECT rc;
 		if (GetWindowRect(a.hwnd, &rc)) {
-			windowSizeSave(rc.right - rc.left, rc.bottom - rc.top);
+			const int h = (minimalView(a) && a.fullWinH >= kMinWindowH)
+			            ? a.fullWinH : (rc.bottom - rc.top);
+			windowSizeSave(rc.right - rc.left, h);
 			windowPosSave(rc.left, rc.top);
 		}
 	}

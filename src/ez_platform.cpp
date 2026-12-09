@@ -144,6 +144,25 @@ void iniSaveWideHighs(bool on) {
 	WritePrivateProfileStringW(L"view", L"widehighs", on ? L"1" : L"0", ini.c_str());
 }
 
+int iniLoadViewMode(int def, int count) {
+	const std::wstring ini = iniPath();
+	if (ini.empty()) return def;
+	// (UINT)-1 as the "absent" default, for the reason the wide-highs key needed 2: mode 0
+	// is a real value (the full view), so asking for 0 cannot tell "0 was written" from
+	// "nothing was written". A value that cannot have been written can.
+	const int v = (int)GetPrivateProfileIntW(L"view", L"mode", (UINT)-1, ini.c_str());
+	if (v < 0 || v >= count) return def;
+	return v;
+}
+
+void iniSaveViewMode(int mode) {
+	const std::wstring ini = iniPath();
+	if (ini.empty()) return;
+	wchar_t buf[8];
+	std::swprintf(buf, 8, L"%d", mode);
+	WritePrivateProfileStringW(L"view", L"mode", buf, ini.c_str());
+}
+
 namespace {
 
 std::wstring regConfigPath(HKEY root, const wchar_t * subkey32) {
