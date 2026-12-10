@@ -2,11 +2,11 @@
 
 ## 0.2.9 — 2026-12-09
 
-One defect fix that only shows on some machines, and three views of the window.
-The cost of an untouched window is unchanged from 0.2.8: on the same six-point,
-three-dynamic-band curve both builds measure in the same 1-2% of one core, and the
-spread between repeated runs of one build is wider than any difference between the
-two.
+One defect fix that only shows on some machines, three views of the window, a bypass
+switch and a pinned window. The cost of an untouched window is unchanged from 0.2.8: on
+the same six-point, three-dynamic-band curve both builds measure in the same 1-2% of one
+core, and the spread between repeated runs of one build is wider than any difference
+between the two.
 
 - **The spectrum now clears when playback stops, on the machines where it did not.**
   The analyser decides "nothing is playing" from the audio it has just read, but the
@@ -19,9 +19,10 @@ two.
   samples arrive", and when they do not the picture falls back to empty on the clock
   rather than waiting for audio that may never come. A capture stream whose device
   goes away is reopened instead of being left dead.
-- **Three views: full, immersive, minimal.** Three buttons in the control bar, left of
-  the preset dropdown; the live one is lit and hovering explains it. Immersive hides
-  the floating band panel and the dynamic EQ panel beside it. Minimal keeps only the
+- **Three views: full, immersive, minimal.** Three buttons in the control bar, right of
+  the bypass switch and left of the preset dropdown; the live one is lit and hovering
+  explains it. Immersive hides the
+  floating band panel and the dynamic EQ panel beside it. Minimal keeps only the
   control bar - no plot, no spectrum - and stops the loopback capture, which makes it
   the cheapest state this program has: measured 0.03-0.23% of one core against 1-2%
   for the full view, with half the private memory (15.3 MB to 7.3 MB) and fewer handles
@@ -30,10 +31,31 @@ two.
   spread): the panel is two cached blits plus one small strip, about 50-100 us of a
   ~3.5 ms frame, so hiding it saves drawing and not capture. The view is a preference
   kept in `EzEQ.ini`; it does not travel with a preset.
+- **A bypass switch that removes the layer, not just the curve.** The emitter used to
+  test `bypass` after it had already written the `Device:` and `Preamp:` lines, so a
+  bypassed chain still carried the output trim and still scoped whatever followed it in
+  the file - a layer that was half there. Bypass now writes the comment header and
+  nothing else: no filters, no plugin line, no trim, no device scope. Measured on the
+  emitter: a bypassed state with a -3 dB trim and a device pattern emits comments only,
+  byte-identical to the same chain with a 0 dB trim.
+  Bypass is a property of the layer rather than of a curve, so it survives a slot switch
+  and a preset load (one invariant, in `adoptState`), it is written into all three slots
+  so the stored state cannot disagree with itself, and it is stripped from a preset when
+  one is saved.
+  The switch sits in the control bar; its word lights while bypass is on, and its knob is
+  the live indicator - green when EzEQ is in the audio path, red when it is not. That is
+  the same verdict the footer's diagnostics use (one `apoAudible()`), and the knob
+  replaced the footer's "LIVE - Equalizer APO" line rather than duplicating it.
+- **Clicking the wordmark pins the window above every other window.** The wordmark is the
+  one piece of the header that is always there, including in the minimal view, and it is
+  not drawn as a button: it lights amber while the window is pinned. The pin is a window
+  preference kept in `EzEQ.ini`, and a pinned window pins its own dropdown list and its
+  Save As box with it - a topmost owner otherwise hides both.
 - **The window can no longer be narrower than the header can draw.** The three view
-  buttons take 126 px out of the header's left cluster, which came straight out of the
-  A/B/C tabs: at the old 660 px floor each tab was 33 px against a declared minimum of
-  40. The floor is now 700 px, recomputed from the header geometry.
+  buttons took 126 px out of the header's left cluster, and the bypass switch another
+  84 px plus its gap, all of it straight out of the A/B/C tabs: at the old 660 px floor
+  each tab was 33 px, and at 700 px it was 18 px, both against a declared minimum of 40.
+  The floor is now 780 px, recomputed from the header geometry, where each tab is 44 px.
 
 ## 0.2.8 — 2026-12-04
 

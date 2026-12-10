@@ -1344,6 +1344,62 @@ int main() {
 		}
 	}
 
+	// ---- bypass: the layer does not exist ----------------------------------
+	//
+	// The emitter used to test st.bypass only AFTER it had written the Device and Preamp
+	// lines, so a "bypassed" chain still lowered the level by the output trim and still
+	// scoped whatever followed it in the file. Measured before this was pinned: a bypassed
+	// state with a -3 dB trim wrote "Preamp: -3 dB" and no filters - a layer that is half
+	// there. These four checks hold the whole contract.
+	{
+		State st;
+		stateDefault(st);
+		st.pointCount = 2;
+		st.bands[0].enabled = 1; st.bands[0].type = FT_Bell;
+		st.bands[0].freq = 1000.f; st.bands[0].gainDb = 6.f; st.bands[0].q = 1.f;
+		st.bands[0].slopeStep = 1;
+		st.bands[1].enabled = 1; st.bands[1].type = FT_Bell;
+		st.bands[1].freq = 200.f; st.bands[1].gainDb = -4.f; st.bands[1].q = 1.f;
+		st.bands[1].slopeStep = 1;
+		st.bands[1].dynOn = 1; st.bands[1].dynRangeDb = 6.f; st.bands[1].dynThrDb = -20.f;
+		st.bands[1].dynRatio = 0.8f; st.bands[1].dynAtkMs = 10.f; st.bands[1].dynRelMs = 200.f;
+		st.outputGainDb = -3.0f;
+
+		ApoEmitOptions opt;
+		opt.comments = true;
+		opt.devicePattern = "Speakers";
+		opt.dynPluginPath = "C:\\test\\EzDynVST.dll";
+		const std::string live = apoEmitConfig(st, SR, opt);
+		check(live.find("Preamp: -3 dB") != std::string::npos &&
+		      live.find("Device: Speakers") != std::string::npos &&
+		      live.find("Filter:") != std::string::npos &&
+		      live.find("VSTPlugin:") != std::string::npos,
+		      "bypass: the live chain carries trim, device scope, filters and the plugin");
+
+		st.bypass = 1;
+		const std::string off = apoEmitConfig(st, SR, opt);
+		check(off.find("Preamp:") == std::string::npos &&
+		      off.find("Device:") == std::string::npos &&
+		      off.find("Filter:") == std::string::npos &&
+		      off.find("VSTPlugin:") == std::string::npos,
+		      "bypass: no trim, no device scope, no filters, no plugin");
+
+		bool onlyComments = true;
+		for (std::size_t at = 0; at < off.size(); ) {
+			const std::size_t nl = off.find('\n', at);
+			const std::string line = off.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+			if (!line.empty() && line[0] != '#') onlyComments = false;
+			if (nl == std::string::npos) break;
+			at = nl + 1;
+		}
+		check(onlyComments, "bypass: every line left in the file is a comment");
+
+		State zero = st;
+		zero.outputGainDb = 0.0f;
+		check(apoEmitConfig(st, SR, opt) == apoEmitConfig(zero, SR, opt),
+		      "bypass: byte-identical to a chain whose output trim is 0 dB");
+	}
+
 	std::printf("==========================================================================\n");
 	std::printf("passed %d, failed %d; worst curve-vs-output error %.4f dB (%s)\n",
 	            g_pass, g_fail, g_worst, g_worstWhat);

@@ -114,6 +114,15 @@ const Color kCtrlEdge    (255, 48, 52, 62);
 //! and the text goes dark: amber text on a light amber tint is the one pairing in
 //! this palette that has almost no contrast.
 const Color kCtrlHotText (255, 26, 20, 8);
+//! The two states of the bypass switch's knob, which is also this window's only
+//! "is EzEQ in the audio path" indicator.
+//!
+//! Green is the colour the footer used to print "LIVE - Equalizer APO" in and red is the
+//! one it reserves for "what you see is not what you hear". The knob took the sentence's
+//! job, so it takes the colours with it: one indicator, one place, and it is visible in
+//! the minimal view where there is no footer at all.
+const Color kLiveOn      (255, 120, 214, 140);
+const Color kLiveOff     (255, 232,  92,  92);
 
 // Default window rectangle. Deliberately the OUTER size, because that is what
 // CreateWindowExW and GetWindowRect deal in, and mixing the two is how a window
@@ -328,9 +337,14 @@ const int kNodeHitR     = 11;
 // is not correct.
 // ---------------------------------------------------------------------------
 
-//! Left edge of the dropdown, measured from the header's left edge. Leaves room
-//! for the "EzEQ / parametric EQ" wordmark, which is painted rather than created
-//! as a control.
+//! Width of the wordmark block, measured from the header's left edge. It leaves room
+//! for the "EzEQ / parametric EQ" wordmark, which is painted rather than created as a
+//! control, and it is also what the wordmark's hit test uses (minus the gap): the block
+//! is drawn 102 px wide, so the block is clickable 102 px wide.
+//!
+//! It is not the dropdown's left edge and has not been since 0.2.9: the bypass switch and
+//! the three view buttons come first now, and headerGeometry() works the dropdown's left
+//! edge out from those.
 const int kHeaderWordmarkW = 108;
 const int kHeaderBtnH      = 32;
 const int kHeaderGap       = 6;
@@ -359,6 +373,15 @@ const int kViewModeCount = 3;
 //! One width for the three mode buttons: the same chip as the icon buttons beside the
 //! dropdown, so the header reads as one row of controls rather than two families.
 const int kModeBtnW = kHeaderBtnW;
+//! The bypass switch: a pill holding the word BYPASS and a knob that slides to the right
+//! to take the whole layer out of the audio path.
+//!
+//! The knob is also the live indicator, so the pill has to hold the word and the knob side
+//! by side. The word sits on the side the knob has left - the classic ON/OFF arrangement -
+//! which keeps the pill at 84 px instead of the ~102 px a fixed word column would need, and
+//! the header's left cluster is exactly where the dropdown's width comes from. 84 leaves a
+//! 48 px text column for a word measured at 36.9 px (Segoe UI Bold, 10 px).
+const int kBypassW = 84;
 //! Client height of the minimal view: the margin, the control bar, the margin.
 const int kMinimalClientH = kMargin * 2 + kHeaderH;
 //! Bounds on the dropdown's width. The floor keeps it usable when the window is
@@ -625,6 +648,7 @@ Layout computeLayout(const RECT & client) {
 //! dead button and sends you looking in the wrong file.
 struct HeaderGeom {
 	RECT preset;
+	RECT bypass;                     // the layer switch: knob right = bypassed
 	RECT mode[kViewModeCount];       // the view switch: 0 full, 1 immersive, 2 minimal
 	RECT btn[4];                        // 0 Save, 1 Save As, 2 Delete, 3 Spectrum
 	RECT slot[kSlotCount];
@@ -644,20 +668,26 @@ HeaderGeom headerGeometry(const Layout & L) {
 	if (slotTotal < kSlotTabMinW * kSlotCount) slotTotal = kSlotTabMinW * kSlotCount;
 
 	// Everything the left cluster must spend before the dropdown gets a pixel:
-	// wordmark, the three mode buttons and their gaps, the gap after the dropdown, the
-	// four icon buttons and their gaps, and the 4 px inset before the first tab.
+	// wordmark, the bypass switch and its gap, the three mode buttons and their gaps, the
+	// gap after the dropdown, the four icon buttons and their gaps, and the 4 px inset
+	// before the first tab.
 	//
-	// The mode buttons sit between the wordmark and the dropdown, so the dropdown's
-	// RIGHT edge does not move: it loses the buttons' width off its left end, which is
+	// The switch and the mode buttons sit between the wordmark and the dropdown, so the
+	// dropdown's RIGHT edge does not move: it loses their width off its left end, which is
 	// what "the dropdown shrinks to the right" means at this resolution.
 	const int modeTotal = kModeBtnW * kViewModeCount + kHeaderGap * (kViewModeCount + 1);
 	const int needRight = kHeaderBtnW * 4 + kHeaderGap * 4;
-	const int leftFixed = kHeaderWordmarkW + modeTotal + needRight + 4;
+	const int leftFixed = kHeaderWordmarkW + kHeaderGap + kBypassW + modeTotal + needRight + 4;
 	int comboW = headerW - slotTotal - leftFixed;
 	if (comboW < kPresetComboMinW) comboW = kPresetComboMinW;
 	if (comboW > kPresetComboMaxW) comboW = kPresetComboMaxW;
 
 	int x = L.header.left + kHeaderWordmarkW + kHeaderGap;
+	hg.bypass.left = x;
+	hg.bypass.right = x + kBypassW;
+	hg.bypass.top = y;
+	hg.bypass.bottom = y + kHeaderBtnH;
+	x += kBypassW + kHeaderGap;
 	for (int i = 0; i < kViewModeCount; ++i) {
 		hg.mode[i].left = x;
 		hg.mode[i].right = x + kModeBtnW;
@@ -1122,6 +1152,11 @@ struct App {
 	//! Index of the mode button under the pointer, or -1. Custom-drawn, so it has no
 	//! hover state of its own and needs one here (same reason as hoverSlot).
 	int     hoverMode = -1;
+	//! The pointer is over the bypass switch (hover feedback + its tooltip).
+	bool    hoverBypass = false;
+	//! The window is pinned above every other one. A window preference, so it lives in
+	//! EzEQ.ini beside the size and position rather than in a preset (see iniLoadTopmost).
+	bool    topmost = false;
 	//! The window height to come back to when the minimal view is left, in WINDOW
 	//! pixels. Zero means "nothing remembered", and the default height is used.
 	int     fullWinH = 0;
@@ -1364,6 +1399,10 @@ void paintIsland(App & a, const RECT & clip);
 RECT dynLiveRect(const App & a);
 //! Half-open point-in-rectangle, the one hit test every control here uses.
 bool insideRect(const RECT & r, POINT pt);
+//! The wordmark's clickable block, in client pixels. Defined with the header's hit tests;
+//! logLayout reads it from earlier in the file, so the logged rectangle is the one the
+//! window actually answers to.
+RECT wordmarkRect(const Layout & L);
 //! Handles a click on one of the island's three band controls; true when consumed.
 bool onIslandControlClick(App & a, POINT pt);
 //! Turns a band's dynamics on or off. One implementation, two entry points (island
@@ -1826,6 +1865,77 @@ static void drawModeButtons(Graphics & g, App & a, const HeaderGeom & hg) {
 		paintModeButton(g, hg.mode[i], i, a.viewMode == i, a.hoverMode == i);
 }
 
+//! Whether what EzEQ writes is in the audio path at all.
+//!
+//! One definition, read by the bypass knob and by the footer. It is deliberately NOT the
+//! bypass state: bypass is the user's choice and is shown by where the knob sits, while
+//! this reports whether the bridge itself works - a fact no click can change. Mixing the
+//! two would paint a deliberate bypass in the same red as a broken install.
+static bool apoAudible() {
+	ApoStatus & st = apoStatus();
+	return st.configOk.load(std::memory_order_relaxed) != 0 && bridgeIncludeInstalled();
+}
+
+//! The bypass switch: a pill, the word BYPASS on the side the knob has left, and a knob
+//! that slides right to take the layer out of the audio path.
+//!
+//! The knob's colour is the live indicator (see apoAudible), so one control reports two
+//! independent things without either hiding the other: where the knob sits is the user's
+//! choice, what colour it is is the bridge's state.
+static void paintBypassSwitch(Graphics & g, const RECT & r, bool on, bool live, bool hot) {
+	const REAL w = (REAL)(r.right - r.left);
+	const REAL h = (REAL)(r.bottom - r.top);
+	const REAL rad = h / 2.f;
+	const REAL inset = 5.f;
+	const REAL knob = h - inset * 2.f;
+	const REAL gap = 4.f;
+
+	// The pen sits half a pixel in, so the outline is one pixel wide and lands on the
+	// pixel grid rather than feathering across two.
+	const REAL x0 = (REAL)r.left + 0.5f, y0 = (REAL)r.top + 0.5f;
+	const REAL ww = w - 1.f, hh = h - 1.f;
+	const REAL d = rad * 2.f - 1.f;
+	GraphicsPath p;
+	p.AddArc(x0, y0, d, d, 180.f, 90.f);
+	p.AddArc(x0 + ww - d, y0, d, d, 270.f, 90.f);
+	p.AddArc(x0 + ww - d, y0 + hh - d, d, d, 0.f, 90.f);
+	p.AddArc(x0, y0 + hh - d, d, d, 90.f, 90.f);
+	p.CloseFigure();
+
+	SolidBrush bg(hot ? Color(255, 41, 44, 53) : kCtrlBg);
+	g.FillPath(&bg, &p);
+	// The rim lights with the word: a bypassed layer is the state worth noticing, and the
+	// switch is the only place it is visible in the minimal view.
+	Pen rim(on ? kAccent : kCtrlEdge, on ? 1.6f : 1.0f);
+	g.DrawPath(&rim, &p);
+
+	FontFamily ff(L"Segoe UI");
+	Font f(&ff, 10.0f, FontStyleBold, UnitPixel);
+	StringFormat sf;
+	sf.SetFormatFlags(StringFormatFlagsNoWrap);
+	sf.SetAlignment(StringAlignmentCenter);
+	sf.SetLineAlignment(StringAlignmentCenter);
+	const REAL tw = w - knob - gap - inset * 2.f;
+	const RectF tr(on ? (REAL)r.left + inset : (REAL)r.left + inset + knob + gap,
+	               (REAL)r.top, tw, h);
+	SolidBrush ink(on ? kAccent : kTextDim);
+	g.DrawString(L"BYPASS", -1, &f, tr, &sf, &ink);
+
+	const REAL kx = on ? ((REAL)r.right - inset - knob) : ((REAL)r.left + inset);
+	const REAL ky = (REAL)r.top + inset;
+	SolidBrush kb(live ? kLiveOn : kLiveOff);
+	g.FillEllipse(&kb, kx, ky, knob, knob);
+	Pen kr(Color(255, 12, 13, 16), 1.0f);
+	g.DrawEllipse(&kr, kx + 0.5f, ky + 0.5f, knob - 1.f, knob - 1.f);
+}
+
+//! The bypass switch, over the cached header - for the same reason as the mode buttons
+//! beside it: the header is in the static layer, and a control painted into it would have
+//! to invalidate that whole layer on every hover.
+static void drawBypassSwitch(Graphics & g, App & a, const HeaderGeom & hg) {
+	paintBypassSwitch(g, hg.bypass, a.model.state().bypass != 0, apoAudible(), a.hoverBypass);
+}
+
 //! One drawn field: fill, frame, text and the arrow that says it opens a list.
 //!
 //! This is a control with no control behind it. The island paints it, hit-tests it
@@ -2063,6 +2173,13 @@ void logLayout(App & a) {
 	// is a second copy of the layout, and it clicks the wrong pixel the day either moves.
 	{
 		const HeaderGeom hg = headerGeometry(L);
+		const RECT wm = wordmarkRect(L);
+		logLine("ui: wordmark client %d,%d..%d,%d  topmost=%d",
+		        (int)wm.left, (int)wm.top, (int)wm.right, (int)wm.bottom, a.topmost ? 1 : 0);
+		logLine("ui: bypass switch client %d,%d..%d,%d%s",
+		        (int)hg.bypass.left, (int)hg.bypass.top,
+		        (int)hg.bypass.right, (int)hg.bypass.bottom,
+		        a.model.state().bypass ? "  bypassed" : "");
 		for (int i = 0; i < kViewModeCount; ++i) {
 			logLine("ui: mode button %d  client %d,%d..%d,%d%s",
 			        i, (int)hg.mode[i].left, (int)hg.mode[i].top,
@@ -3414,14 +3531,18 @@ void drawPresetField(Graphics & g, App & a) {
 	paintField(g, hg.preset, label, true, a.popupField == PopupPreset, -1);
 }
 
-//! The window title block. Takes no App: it is the one panel that shows nothing
-//! the state can change, which is why it is also the one that never needs
-//! repainting on an edit.
+//! The window title block: the wordmark, the A/B/C tabs, and the header's frame.
+//!
+//! This is part of the cached static layer, and that is why it takes the App: the wordmark
+//! is painted amber while the window is pinned (`setTopmost`) and the tabs are painted hot
+//! while the pointer is over one, so both of those changes have to DROP the cache rather
+//! than just invalidate the window - an invalidated window blits the cached layer back, and
+//! the highlight would be one event behind for as long as nothing else rebuilt it.
 void drawHeader(Graphics & g, App & a, const Layout & L) {
 	FontFamily ff(L"Segoe UI");
 	Font fBig(&ff, 17.0f, FontStyleBold, UnitPixel);
 	Font fSmall(&ff, 10.0f, FontStyleRegular, UnitPixel);
-	SolidBrush tb(kText);
+	SolidBrush tb(a.topmost ? kAccent : kText);
 	SolidBrush dim(kTextDim);
 
 	RectF r((REAL)(L.header.left + 2), (REAL)(L.header.top + 3), 110.f, 22.f);
@@ -3571,11 +3692,10 @@ static void buildFooter(App & a, FooterText & t) {
 	// There used to be an "Auto headroom" checkbox that subtracted this peak
 	// automatically. It is gone: with it on, raising one band ducked the whole
 	// track, which is the opposite of what "raise this band" means, and the user
-	// found it useless in practice. apoAutoHeadroomDb() survives only so this
-	// warning can still be honest about the fact - and the remedy it names is now
-	// the Output slider, which is a control the user can actually reach.
+	// found it useless in practice. The remedy it names is the Output slider, which
+	// is a control the user can actually reach.
 	//
-	// The number comes from the same cascade the graph draws, so it cannot
+	// The number comes from the same cascade the graph draws (apoPeakDb), so it cannot
 	// disagree with the picture. Reported as a positive "peak", not as a
 	// headroom, because "peak +9.9 dB" is the fact and "headroom -9.9 dB" is a
 	// double negative the user has to undo in their head.
@@ -3583,17 +3703,21 @@ static void buildFooter(App & a, FooterText & t) {
 	// The threshold is 0.05 dB rather than 0: format_float rounds to one decimal,
 	// so anything under it would print as "peak +0.0 dB", which reads as a
 	// warning that has lost its reason.
-	const bool wouldClip = peakDb > 0.05;
+	//
+	// A bypassed layer applies nothing, so a curve that would clip does not clip. Warning
+	// about it would tell the user to lower a control that is not in the chain at all.
+	const bool wouldClip = !a.model.state().bypass && peakDb > 0.05;
 	if (wouldClip) {
 		// The warning REPLACES the write statistics rather than being appended to
 		// them, and that is a fit calculation rather than a preference.
 		//
-		// The middle column is 399 px: footer.right - kRightColW - kGap - midX.
-		// "wrote 2.45 ms, 2746 ms ago   reload ~6 ms   n=1" already occupies about
-		// 260 px of it, so appending the warning put its tail past the right edge
-		// and GDI+ clipped it mid-sentence - the fix named in a sentence nobody
-		// could finish reading. Shortening the wording does not help; the two
-		// strings together are simply wider than the column.
+		// The middle column was 399 px when the footer had three columns:
+		// footer.right - kRightColW - kGap - midX. "wrote 2.45 ms, 2746 ms ago
+		// reload ~6 ms   n=1" already occupied about 260 px of it, so appending
+		// the warning put its tail past the right edge and GDI+ clipped it
+		// mid-sentence - the fix named in a sentence nobody could finish reading.
+		// The column is 576 px now that the right column is gone, but the two
+		// strings together still read as one run-on line, so the rule stays.
 		//
 		// n= is kept because it is the one counter worth having at a glance, and
 		// the timing it displaces is diagnostic rather than urgent.
@@ -3606,7 +3730,13 @@ static void buildFooter(App & a, FooterText & t) {
 	t.rt = rt;
 	// Red is reserved for "what you see is not what you hear". Both of these
 	// conditions qualify, and neither is recoverable by touching the curve.
-	t.audible = dirFound && included;
+	//
+	// The two booleans above exist only to say WHICH half of the bridge failed, in words;
+	// the verdict itself is apoAudible(), the same function the bypass knob reads. The
+	// old third column printed that verdict here as "LIVE - Equalizer APO"; the knob in
+	// the header carries it now, which also makes it visible in the minimal view, where
+	// there is no footer at all.
+	t.audible = apoAudible();
 	t.broken = !t.audible || wouldClip || (errors != 0 && writes == 0);
 }
 
@@ -3620,10 +3750,13 @@ static void paintFooter(Graphics & g, const Layout & L, const FooterText & t) {
 	SolidBrush tb(kTextDim);
 	const pfc::string8 & left = t.left;
 	const pfc::string8 & rt = t.rt;
-	const bool audible = t.audible;
 	const bool broken = t.broken;
 
-	// Three columns, sized so the widest string each can hold actually fits.
+	// Two columns: the fixed facts on the left, the diagnostics centred in what is left.
+	//
+	// It was three, the third being "LIVE - Equalizer APO". The bypass switch's knob in the
+	// header carries that now, so the sentence is gone rather than printed twice - and the
+	// knob is visible in the minimal view, where this footer does not exist at all.
 	//
 	// The original used footer.left+130 for the first column (leaving 120 px of
 	// nothing to its left) and footer.left+470..footer.right-250 for the middle
@@ -3632,29 +3765,20 @@ static void paintFooter(Graphics & g, const Layout & L, const FooterText & t) {
 	// one message in the window that has to be readable in full.
 	const int kLeftColX  = 10;    // from footer.left
 	const int kLeftColW  = 300;
-	const int kRightColW = 185;
 	const int kGap       = 8;
 
 	const REAL midX = (REAL)(L.footer.left + kLeftColX + kLeftColW + kGap);
-	const REAL midW = (REAL)(L.footer.right - kRightColW - kGap) - midX;
+	const REAL midW = (REAL)(L.footer.right - kGap) - midX;
 
 	RectF r((REAL)(L.footer.left + kLeftColX), (REAL)(L.footer.top + 5), (REAL)kLeftColW, 16.f);
 	g.DrawString(pfc::stringcvt::string_wide_from_utf8(left), -1, &f, r, &fmtDefault(), &tb);
 
-	// Red is reserved for "what you see is not what you hear". Both of these
-	// conditions qualify, and neither is recoverable by touching the curve.
 	// Red is reserved for "what you see is not what you hear": buildFooter decides
-	// which of the two conditions holds, this only paints it.
-	SolidBrush rb(broken ? Color(255, 232, 92, 92) : kTextDim);
+	// which of the conditions holds, this only paints it.
+	SolidBrush rb(broken ? kLiveOff : kTextDim);
 	StringFormat sfMid; sfMid.SetAlignment(StringAlignmentCenter);
 	RectF r2(midX, (REAL)(L.footer.top + 5), midW, 16.f);
 	g.DrawString(pfc::stringcvt::string_wide_from_utf8(rt), -1, &f, r2, &sfMid, &rb);
-
-	SolidBrush cb(audible ? Color(255, 120, 214, 140) : Color(255, 220, 150, 90));
-	StringFormat sf; sf.SetAlignment(StringAlignmentFar);
-	RectF r3((REAL)(L.footer.right - kRightColW), (REAL)(L.footer.top + 5), (REAL)(kRightColW - 2), 16.f);
-	g.DrawString(audible ? L"LIVE - Equalizer APO" : L"NOT IN THE AUDIO PATH",
-	             -1, &f, r3, &sf, &cb);
 }
 
 //! Paints the whole window into a memory bitmap and blits once, so resizing is
@@ -4274,6 +4398,94 @@ static void drawModeHint(App & a, const RECT & clip) {
 	g.DrawString(text, -1, &f, RectF(x + padX, y, w - padX * 2.0f, h), &sf, &ink);
 }
 
+//! The bypass switch's tooltip: what the switch does, and what the knob's colour means.
+//!
+//! Two facts, so two lines where there is room under the bar. In the minimal view the
+//! window IS the bar, so the hint goes inside it and says the same thing in fewer words -
+//! and there the knob is the only live indicator there is, which is why even the short
+//! form is worth showing.
+//!
+//! The reason a knob is red is deliberately NOT repeated here: the footer's middle column
+//! already says which half of the bridge failed, in full and in red. Two copies of that
+//! rule would drift apart the first time either one was edited.
+static void drawBypassHint(App & a, const RECT & clip) {
+	if (!a.hoverBypass || !a.frameDc) return;
+	const bool on = a.model.state().bypass != 0;
+	const bool live = apoAudible();
+	const bool inBar = minimalView(a);
+
+	const wchar_t * const line1 = on
+		? L"Bypass 已开启：EzEQ 不向 Equalizer APO 输出任何配置，这一层不存在"
+		: L"Bypass 已关闭：EzEQ 正常输出曲线";
+	// The two lines must not contradict each other. With bypass on the layer really is
+	// absent while the bridge is still healthy, so this line is about the BRIDGE and never
+	// claims "LIVE" - the dot reports "can EzEQ's writes reach the audio at all", which is a
+	// different fact from "is bypass on", and the switch's position carries the second one.
+	const wchar_t * const line2 = live
+		? L"圆点绿色：Equalizer APO 桥接正常"
+		: L"圆点红色：未接入音频链（原因见窗口底部）";
+	// In the minimal view the box has to fit inside the preset field, and the dot is the
+	// only indicator on screen there - so the short form carries both facts, not just one.
+	const wchar_t * const shortText = on
+		? (live ? L"旁路开 · 绿点" : L"旁路开 · 红点")
+		: (live ? L"旁路关 · 绿点" : L"旁路关 · 红点");
+
+	RECT client;
+	if (!a.hwnd || !GetClientRect(a.hwnd, &client)) return;
+	const HeaderGeom hg = headerGeometry(computeLayout(client));
+	const RECT & br = hg.bypass;
+
+	Graphics g(a.frameDc);
+	g.SetSmoothingMode(SmoothingModeAntiAlias);
+	g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+	FontFamily ff(L"Segoe UI");
+	Font f(&ff, 12.5f, FontStyleRegular, UnitPixel);
+	StringFormat sf;
+	sf.SetFormatFlags(StringFormatFlagsNoWrap);
+	sf.SetAlignment(StringAlignmentNear);
+	sf.SetLineAlignment(StringAlignmentCenter);
+	const REAL padX = 10.0f, lineH = 19.0f, padY = 5.0f;
+
+	REAL x, y, w, h;
+	bool twoLines = false;
+	if (!inBar && (REAL)(client.bottom - br.bottom) >= lineH * 2.0f + padY * 2.0f + 8.0f) {
+		RectF e1, e2;
+		g.MeasureString(line1, -1, &f, PointF(0, 0), &sf, &e1);
+		g.MeasureString(line2, -1, &f, PointF(0, 0), &sf, &e2);
+		w = std::max(e1.Width, e2.Width) + padX * 2.0f;
+		h = lineH * 2.0f + padY * 2.0f;
+		x = (REAL)br.left;
+		y = (REAL)br.bottom + 6.0f;
+		twoLines = true;
+	} else {
+		// Inside the bar: start where the preset field starts and stop before the first
+		// icon button, so the box never goes under a child window.
+		RectF es;
+		g.MeasureString(shortText, -1, &f, PointF(0, 0), &sf, &es);
+		w = es.Width + padX * 2.0f;
+		h = 25.0f;
+		x = (REAL)hg.preset.left;
+		const REAL room = (REAL)(hg.btn[0].left - hg.preset.left) - (REAL)kHeaderGap;
+		if (w > room) w = room;
+		y = (REAL)br.top + ((REAL)(br.bottom - br.top) - h) / 2.0f;
+	}
+	if (x + w > (REAL)client.right - 4.0f) x = (REAL)client.right - 4.0f - w;
+	if (x < (REAL)client.left + 4.0f) x = (REAL)client.left + 4.0f;
+
+	g.SetClip(Rect(clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top));
+	SolidBrush bg(Color(235, 24, 26, 31));
+	Pen border(Color(255, 62, 66, 76), 1.0f);
+	g.FillRectangle(&bg, x, y, w, h);
+	g.DrawRectangle(&border, x, y, w - 1.0f, h - 1.0f);
+	SolidBrush ink(Color(255, 212, 216, 224));
+	if (twoLines) {
+		g.DrawString(line1, -1, &f, RectF(x + padX, y + padY, w - padX * 2.0f, lineH), &sf, &ink);
+		g.DrawString(line2, -1, &f, RectF(x + padX, y + padY + lineH, w - padX * 2.0f, lineH), &sf, &ink);
+	} else {
+		g.DrawString(shortText, -1, &f, RectF(x + padX, y, w - padX * 2.0f, h), &sf, &ink);
+	}
+}
+
 //! Composites one column of the analyser over rows [r0, r1) of the frame.
 //!
 //! `cache` is the static backdrop and `curve` the premultiplied curve layer; the
@@ -4627,6 +4839,7 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 			// music played. They are one box each, so redrawing them here costs nothing.
 			drawListenHint(a, u);
 			drawModeHint(a, u);
+			drawBypassHint(a, u);
 			BitBlt(hdc, u.left, u.top, u.right - u.left, u.bottom - u.top,
 			       a.frameDc, u.left, u.top, SRCCOPY);
 			return;
@@ -4713,9 +4926,9 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 		footShown = true;
 	}
 
-	// The header's preset field and the three mode buttons, for the same reason as the
-	// island below: paint, and they have to be drawn after the cache blit that would
-	// otherwise put their area back to bare header.
+	// The header's preset field, the bypass switch and the three mode buttons, for the same
+	// reason as the island below: paint, and they have to be drawn after the cache blit that
+	// would otherwise put their area back to bare header.
 	{
 		const HeaderGeom hg = headerGeometry(L);
 		RECT dst;
@@ -4726,6 +4939,16 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 			gf.SetPixelOffsetMode(PixelOffsetModeHalf);
 			gf.SetClip(Rect(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top));
 			drawPresetField(gf, a);
+		}
+		// Its own clip, like the mode buttons below: one Graphics for both would re-clip
+		// the switch's text with the chips' union rectangle.
+		if (IntersectRect(&dst, &hg.bypass, &u)) {
+			Graphics gb(a.frameDc);
+			gb.SetSmoothingMode(SmoothingModeAntiAlias);
+			gb.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+			gb.SetPixelOffsetMode(PixelOffsetModeHalf);
+			gb.SetClip(Rect(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top));
+			drawBypassSwitch(gb, a, hg);
 		}
 		// Their own clip rather than one Graphics for both: the union of three chips is a
 		// wide rectangle that would re-clip the preset field's text with it.
@@ -4759,6 +4982,7 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 	// and the mode button's, which has to be over everything for the same reason.
 	drawListenHint(a, u);
 	drawModeHint(a, u);
+	drawBypassHint(a, u);
 
 	BitBlt(hdc, u.left, u.top, u.right - u.left, u.bottom - u.top,
 	       a.frameDc, u.left, u.top, SRCCOPY);
@@ -4884,7 +5108,12 @@ void updateDynMeters(App & a) {
 		const Band & bd = s.bands[b];
 		if (bd.enabled && bd.dynOn) ++dynCount;
 	}
-	if (dynCount == 0) {
+	// Nothing dynamic to meter - because there are no dynamic bands, or because the whole
+	// layer is bypassed and the plugin is not in the chain at all. Either way nothing is
+	// being applied, so the meters fall back to zero: without this a bypassed curve keeps
+	// moving to a law the audio is not running, which is the one thing the picture must not
+	// do - and the footer has already stopped warning about clipping for the same reason.
+	if (dynCount == 0 || s.bypass) {
 		for (int b = 0; b < MAX_BANDS; ++b) {
 			App::DynMeter & m = a.dynMeter[b];
 			if (m.offsetDb == 0.0f && m.levelDb == -120.0f) continue;   // already clean
@@ -5166,11 +5395,68 @@ void refreshControls(App & a) {
 	invalidateIslandPaint(a);
 }
 
-void applyState(App & a, const State & s) {
+//! Installs `s` as the live state without letting it change the layer's bypass.
+//!
+//! Bypass belongs to the layer, not to a curve: switching slot or loading a preset must
+//! not be able to turn it on or off, or "this layer does not exist" would stop being true
+//! the moment the user compared two curves.
+//!
+//! It is still stored in State, because that is where the emitter reads it - one
+//! definition, one place. "Global" is therefore an invariant rather than a second flag:
+//! every state that enters the model has its bypass overwritten with the live one, and
+//! currentSlots() writes that one value into all three slots when the file is built, so the
+//! stored slots cannot disagree with each other either.
+static void adoptState(App & a, const State & s) {
+	const int32_t bypass = a.model.state().bypass ? 1 : 0;
 	a.model.state() = s;
+	a.model.state().bypass = bypass;
+}
+
+void applyState(App & a, const State & s) {
+	adoptState(a, s);
 	a.meterStructureRev = 0xFFFFFFFFu;   // a different curve: re-attach every meter
 	commit(a);
 	refreshControls(a);
+	InvalidateRect(a.hwnd, nullptr, FALSE);
+}
+
+//! Turns the whole layer off or on, and writes it out.
+//!
+//! The emitter answers a bypassed state by writing nothing at all, so this is the only
+//! thing that decides whether EzEQ is in the audio path. It goes through commit() like
+//! every other edit: the settle timer writes the file within about 145 ms, which is the
+//! same latency a preset load has.
+void setBypass(App & a, bool on) {
+	const int32_t v = on ? 1 : 0;
+	const int32_t was = a.model.state().bypass ? 1 : 0;
+	if (was == v) return;
+	a.model.state().bypass = v;
+	// The old value is read rather than derived from `on`, because this line is what the
+	// bypass probe asserts the click on: deriving it made the log depend on the early return
+	// above staying exactly where it is.
+	logLine("ui: bypass %d -> %d", was, v);
+	commit(a);
+	InvalidateRect(a.hwnd, nullptr, FALSE);
+}
+
+//! Pins the window above every other one, or releases it.
+//!
+//! The wordmark is the control, and it is not drawn as a button on purpose: the logo is the
+//! one piece of the header that is always there - including in the minimal view, where the
+//! header is the whole window - and a pin with a chip of its own would cost the header
+//! width the bypass switch already took. The lit word is the state.
+void setTopmost(App & a, bool on) {
+	if (!a.hwnd || a.topmost == on) return;
+	a.topmost = on;
+	iniSaveTopmost(on);
+	logLine("ui: topmost %d -> %d", on ? 0 : 1, on ? 1 : 0);
+	// SWP_NOACTIVATE: pinning is not a request for the focus, and taking it would close
+	// whatever list the user was about to use.
+	SetWindowPos(a.hwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+	             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	// The wordmark is painted into the cached static layer, so its colour only changes
+	// when that layer is rebuilt. A click is rare enough that dropping the layer is free.
+	a.cacheValid = false;
 	InvalidateRect(a.hwnd, nullptr, FALSE);
 }
 
@@ -5223,6 +5509,33 @@ int hitTestMode(const Layout & L, POINT pt) {
 		if (pt.x >= m.left && pt.x < m.right && pt.y >= m.top && pt.y < m.bottom) return i;
 	}
 	return -1;
+}
+
+//! True when the bypass switch is the thing being pointed at. The whole pill is the target,
+//! not just the knob: a switch whose only clickable part is a 22 px circle is a switch
+//! people miss, and clicking the word to toggle it is what every other switch does.
+bool hitTestBypass(const Layout & L, POINT pt) {
+	const HeaderGeom hg = headerGeometry(L);
+	const RECT & b = hg.bypass;
+	return pt.x >= b.left && pt.x < b.right && pt.y >= b.top && pt.y < b.bottom;
+}
+
+//! The wordmark's clickable block, in client pixels.
+//!
+//! It covers the version line as well as the big word, and it is as wide as the block the
+//! header actually paints - `kHeaderWordmarkW` minus the gap - rather than just the width of
+//! "EzEQ". The first version of this used the word's own 44 px, which left the right half of
+//! the subtitle ("...v0.2.9") painted but dead to the mouse: a control that is drawn and does
+//! not answer is worse than one that is not there. One definition, read by the hit test and
+//! by logLayout, so a probe clicks what the window actually answers to.
+RECT wordmarkRect(const Layout & L) {
+	return RECT{ L.header.left, L.header.top,
+	             L.header.left + kHeaderWordmarkW - kHeaderGap, L.header.bottom };
+}
+
+bool hitTestWordmark(const Layout & L, POINT pt) {
+	const RECT r = wordmarkRect(L);
+	return pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
 }
 
 //! Creates a point where the user clicked and selects it.
@@ -5588,7 +5901,11 @@ bool promptForPresetName(HWND parent, std::wstring & inout) {
 	}
 
 	const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-	const DWORD exStyle = WS_EX_DLGMODALFRAME;
+	// A pinned owner hides a dialog that is not pinned itself, and this is the window a
+	// preset name is typed into - it has to be reachable. Read the owner's own state rather
+	// than a flag, so it cannot disagree with the window.
+	const DWORD exStyle = WS_EX_DLGMODALFRAME |
+	                     ((GetWindowLongPtrW(parent, GWL_EXSTYLE) & WS_EX_TOPMOST) ? WS_EX_TOPMOST : 0);
 	// Size the FRAME from the desired CLIENT.
 	//
 	// The version that hardcoded a frame size and then laid children out in
@@ -5693,7 +6010,14 @@ void onSave(App & a, bool asNew) {
 	// that until a full save/load round trip.
 	copyName(s.name, name.get_ptr());
 
-	if (!a.presets.save(name, s)) {
+	// A preset describes the sound, not whether the layer happened to be bypassed when it
+	// was saved. The file is written with bypass off for the same reason the view mode is
+	// not stored in a preset: the person who loads it next did not ask for the state the
+	// person who saved it was in. Loading ignores the field anyway (adoptState), so this
+	// only keeps the file honest about what it is.
+	State toSave = s;
+	toSave.bypass = 0;
+	if (!a.presets.save(name, toSave)) {
 		// A failed save is an explicit user action failing, so it says so. The
 		// original only wrote to the host console, which a standalone window does
 		// not have - and a save that silently does nothing is worse than an
@@ -5877,6 +6201,7 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 	const bool hs = (pt.x >= sh.left && pt.x < sh.right && pt.y >= sh.top && pt.y < sh.bottom);
 	const int hsl = hitTestSlot(L, pt);
 	const int hmode = hitTestMode(L, pt);
+	const bool hbp = hitTestBypass(L, pt);
 
 	// The listen button's hover state and its hint. The rectangle comes from the island
 	// every move because the island slides with the selected point; a hover change also
@@ -5894,7 +6219,7 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 	}
 
 	if (hb != a.hoverBand || hk != a.hoverKnob || hs != a.hoverOutSlider || hsl != a.hoverSlot ||
-	    hmode != a.hoverMode) {
+	    hmode != a.hoverMode || hbp != a.hoverBypass) {
 		// Logged on transitions only, never per mouse move.
 		//
 		// Hover is what keeps the repaint timer alive, and the timer's cost is a
@@ -5910,8 +6235,15 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 		a.hoverBand = hb;
 		a.hoverKnob = hk;
 		a.hoverOutSlider = hs;
+		// The A/B/C tabs are the one painted control still drawn INTO the cached static layer
+		// (drawHeader), so their hover highlight has to drop that layer: invalidating the
+		// window only blits the cache back, and the highlight would then appear whenever
+		// something else happened to rebuild it - a whole event late, or never. A transition
+		// needs the pointer to cross a tab edge, so the one static rebuild it costs is rare.
+		if (hsl != a.hoverSlot) a.cacheValid = false;
 		a.hoverSlot = hsl;
 		a.hoverMode = hmode;
+		a.hoverBypass = hbp;
 		InvalidateRect(a.hwnd, nullptr, FALSE);
 	}
 }
@@ -6621,7 +6953,7 @@ void popupShow(App & a, std::vector<PopupItem> items, int field, const RECT & an
 	// a layered window composites its pixels and a fast repaint can be caught mid-update.
 	const LONG_PTR ex = GetWindowLongPtrW(a.popup, GWL_EXSTYLE);
 	if (!(ex & WS_EX_LAYERED)) SetWindowLongPtrW(a.popup, GWL_EXSTYLE, ex | WS_EX_LAYERED);
-	SetWindowPos(a.popup, HWND_TOP, x, startY, w, startH, SWP_NOACTIVATE);
+	SetWindowPos(a.popup, a.topmost ? HWND_TOPMOST : HWND_TOP, x, startY, w, startH, SWP_NOACTIVATE);
 	ShowWindow(a.popup, SW_SHOWNOACTIVATE);
 	SetLayeredWindowAttributes(a.popup, 0, (BYTE)a.popupAlpha, LWA_ALPHA);
 	// Shown without activation and WITHOUT the mouse capture, and both are deliberate.
@@ -7028,10 +7360,14 @@ void presetPick(int value) {
 
 //! A click (or a double click) on something this file paints, instead of a control.
 //!
-//! Reports whether it was consumed. In order:
+//! Reports whether it was consumed. In order - and the order is the semantics, because the
+//! rectangles are laid out left to right and must not overlap:
 //!
 //!   * a list that is up goes away, and the click is swallowed - forwarded, it would mean
 //!     "add a point here", and dismissing a dropdown must not edit the curve under it;
+//!   * the wordmark pins or unpins the window;
+//!   * the bypass switch takes the layer out of the audio path, or back in;
+//!   * the three view buttons switch the view;
 //!   * the header's preset field opens its list;
 //!   * the island's power switch, shape field and slope field do their thing.
 //!
@@ -7047,6 +7383,24 @@ bool paintedControlClick(App & a, POINT pt) {
 	RECT rc; GetClientRect(a.hwnd, &rc);
 	const Layout L = computeLayout(rc);
 	const HeaderGeom hg = headerGeometry(L);
+	// The wordmark comes first: it is the leftmost thing in the header, and a click that
+	// lands on it must not reach the switch or the preset field beside it.
+	if (hitTestWordmark(L, pt)) {
+		logLine("ui: wordmark click at %d,%d", (int)pt.x, (int)pt.y);
+		SetFocus(a.hwnd);
+		setTopmost(a, !a.topmost);
+		return true;
+	}
+	// The bypass switch comes first: it is the leftmost painted control in the header, and
+	// a click that lands on it must not reach the preset field behind it. Clicking anywhere
+	// on the pill toggles it, which is what every other switch does - a target that was only
+	// the 22 px knob would be a control people miss.
+	if (hitTestBypass(L, pt)) {
+		logLine("ui: bypass switch click at %d,%d", (int)pt.x, (int)pt.y);
+		SetFocus(a.hwnd);
+		setBypass(a, a.model.state().bypass == 0);
+		return true;
+	}
 	// The mode buttons come before the preset field: they are the leftmost thing in the
 	// header, and a click that lands on one must not open the list behind it.
 	const int md = hitTestMode(L, pt);
@@ -8169,8 +8523,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		return 0;
 
 	case WM_MOUSELEAVE:
-		if (a.hoverBand != -1 || a.hoverKnob != -1 || a.hoverMode != -1) {
-			a.hoverBand = -1; a.hoverKnob = -1; a.hoverMode = -1;
+		if (a.hoverBand != -1 || a.hoverKnob != -1 || a.hoverMode != -1 || a.hoverBypass) {
+			a.hoverBand = -1; a.hoverKnob = -1; a.hoverMode = -1; a.hoverBypass = false;
 			InvalidateRect(hwnd, nullptr, FALSE);
 		}
 		return 0;
@@ -8460,6 +8814,14 @@ void openWindow(const ezeq::SlotSet & initial) {
 
 	ShowWindow(a.hwnd, SW_SHOWNORMAL);
 	SetForegroundWindow(a.hwnd);
+	// Pinned above every other window, if that is how it was left. Applied after the size
+	// and the view are restored: both go through SetWindowPos, and neither should have to
+	// know about the z-order.
+	a.topmost = iniLoadTopmost(false);
+	if (a.topmost) {
+		SetWindowPos(a.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+		logLine("ui: topmost restored from ini");
+	}
 	layoutChildren(a);
 	refreshControls(a);
 	InvalidateRect(a.hwnd, nullptr, FALSE);
@@ -8555,15 +8917,16 @@ void closeWindow() {
 
 void pushState(const ezeq::State & s) {
 	if (!app().hwnd) return;
-	app().model.state() = s;
-	app().meterStructureRev = 0xFFFFFFFFu;   // a different curve: re-attach every meter
+	App & a = app();
+	adoptState(a, s);
+	a.meterStructureRev = 0xFFFFFFFFu;   // a different curve: re-attach every meter
 	// Keep the live slot coherent with the model. Without this, a push followed by
 	// a slot switch would write the OLD contents back over the pushed state, and
 	// the pushed curve would vanish the first time the user compared anything.
-	app().slotSet.slots[app().activeSlot] = s;
-	app().model.commit();
-	refreshControls(app());
-	InvalidateRect(app().hwnd, nullptr, FALSE);
+	a.slotSet.slots[a.activeSlot] = a.model.state();
+	a.model.commit();
+	refreshControls(a);
+	InvalidateRect(a.hwnd, nullptr, FALSE);
 }
 
 bool windowOpen() {
@@ -8580,6 +8943,13 @@ ezeq::SlotSet currentSlots() {
 	// caller would persist a stale copy of the active slot - every edit made since
 	// the last switch exists only in the model.
 	a.slotSet.slots[a.activeSlot] = a.model.state();
+	// Bypass belongs to the layer, and it is stored in State because that is where the
+	// emitter reads it. Writing it into every slot HERE - at the one point where the file is
+	// built - is what keeps the stored slots from disagreeing: a slot that was last written
+	// before the toggle would otherwise still carry the old value on disk, and the next
+	// launch would take the active slot's copy as the truth.
+	const int32_t bypass = a.model.state().bypass ? 1 : 0;
+	for (int i = 0; i < kSlotCount; ++i) a.slotSet.slots[i].bypass = bypass;
 	a.slotSet.activeSlot = a.activeSlot;
 	a.slotSet.reserved = 0;
 	return a.slotSet;

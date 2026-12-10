@@ -6,10 +6,16 @@
 # Runs every layer of verification and writes one self-contained log:
 #
 #   1. build                     - compiler output, warnings, toolchain versions
-#   2. ez_verify                 - 104 in-process DSP checks (zero SDK, no audio)
+#   2. ez_verify                 - in-process DSP and emitter checks (zero SDK, no audio)
 #   3. emitter matrix            - each preset emitted, rendered through the real
 #                                  Equalizer APO, and compared against the curve
 #                                  EzEQ itself would draw
+#
+# The window-level probes are NOT here, and deliberately: they need EzEQ closed and they
+# drive real windows with posted mouse messages, each taking a minute or two. Run the ones
+# that cover what you changed - tools\mode_probe.ps1, bypass_probe.ps1, topmost_probe.ps1,
+# slot_probe.ps1, outslider_probe.ps1, saveas_probe.ps1, presetname_probe.ps1,
+# popup_hover_probe.ps1, shape_probe.ps1, knobwheel_probe.ps1, perf_probe.ps1.
 #
 # Layer 2 and layer 3 answer different questions and neither implies the other:
 #   * ez_verify asks "does designSections() produce coefficients whose response

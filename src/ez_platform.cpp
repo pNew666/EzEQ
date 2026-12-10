@@ -163,6 +163,23 @@ void iniSaveViewMode(int mode) {
 	WritePrivateProfileStringW(L"view", L"mode", buf, ini.c_str());
 }
 
+bool iniLoadTopmost(bool def) {
+	const std::wstring ini = iniPath();
+	if (ini.empty()) return def;
+	// 2 as the "absent" default, for the reason the wide-highs key needed it: a 0 is a
+	// real value here (not pinned), so asking for 0 cannot tell "0 was written" from
+	// "nothing was written".
+	const UINT v = GetPrivateProfileIntW(L"window", L"topmost", 2, ini.c_str());
+	if (v == 2) return def;
+	return v != 0;
+}
+
+void iniSaveTopmost(bool on) {
+	const std::wstring ini = iniPath();
+	if (ini.empty()) return;
+	WritePrivateProfileStringW(L"window", L"topmost", on ? L"1" : L"0", ini.c_str());
+}
+
 namespace {
 
 std::wstring regConfigPath(HKEY root, const wchar_t * subkey32) {

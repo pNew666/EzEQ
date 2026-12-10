@@ -26,18 +26,22 @@ std::wstring exePath();
 //! is not redundant - without it a hand-edited or stale ini could reopen the
 //! window smaller than the header geometry can draw.
 //!
-//! The floor exists because the header has to hold a wordmark, the three view
-//! buttons, the preset dropdown, the four icon buttons and the three A/B/C tabs in
-//! a single row, and below it the tabs would be narrower than the letters in them.
+//! The floor exists because the header has to hold a wordmark, the bypass switch, the
+//! three view buttons, the preset dropdown, the four icon buttons and the three A/B/C tabs
+//! in a single row, and below it the tabs would be narrower than the letters in them.
 //!
-//! It was 660 when the row held three buttons fewer. The three view buttons added
-//! 126 px to the left cluster, which comes straight out of the tabs' share: at 660
-//! each tab was 33 px against a kSlotTabMinW of 40, so the floor no longer meant
-//! what its comment said. The number below is that floor recomputed - left cluster
-//! 398 + dropdown minimum 120 + 4 px inset + three tabs at their minimum 120 + the
-//! two side margins - plus the 16 px a default frame adds, and rounded up so the
-//! margin is not zero on a machine whose frame is a pixel wider.
-constexpr int kMinWindowW = 700;
+//! It was 660 when the row held three buttons fewer, and 700 after the three view buttons
+//! added 126 px to the left cluster. The bypass switch adds 84 px and one 6 px gap, which
+//! comes straight out of the tabs' share again: at 700 each tab would have been 18 px
+//! against a kSlotTabMinW of 40.
+//!
+//! The number below is that floor recomputed - left cluster 488 + dropdown minimum 120 +
+//! 4 px inset + three tabs at their minimum 120 + the two side margins - plus the 16 px a
+//! default frame adds, and rounded up so the margin is not zero on a machine whose frame is
+//! a pixel wider. (The left-cluster figure is 6 px short of the real one - it counts four
+//! icon-button gaps where the row has five - which is why the floor is rounded up rather
+//! than taken literally: at 780 each tab is 44 px.)
+constexpr int kMinWindowW = 780;
 constexpr int kMinWindowH = 480;
 
 //! Directory containing the running executable, with no trailing backslash.
@@ -87,6 +91,14 @@ void iniSaveWideHighs(bool on);
 //! as absent and `def` comes back, exactly like a missing key.
 int  iniLoadViewMode(int def, int count);
 void iniSaveViewMode(int mode);
+
+//! Reads/writes whether the window is pinned above every other one, from EzEQ.ini.
+//!
+//! A window preference, so it sits beside the size and position rather than in a preset.
+//! Same absent-key handling as the keys above: the sentinel is a value that cannot have
+//! been written, so "0 was written" and "nothing was written" stay distinguishable.
+bool iniLoadTopmost(bool def);
+void iniSaveTopmost(bool on);
 
 //! Finds Equalizer APO's config directory.
 //!

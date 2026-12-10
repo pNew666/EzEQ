@@ -158,6 +158,10 @@ inline double apoPeakDb(const BiquadCascade & cas, const State & st, double srat
 //! It used to design every band again at every probe - 481 probes x 24 bands -
 //! which measured 26.6 ms for 24 bands at 96 dB/oct and ran on every repaint.
 //! That is more than a frame for a number in the footer.
+//!
+//! A bypassed state has no headroom to report and returns zero: nothing is emitted, so
+//! nothing can clip. The emitter never reaches this with bypass set (apoEmitConfig returns
+//! first), but this is a helper other tools call directly.
 inline double apoAutoHeadroomDb(const State & st, double srate) {
     if (st.bypass) return 0.0;
     const int probes = 480;   // 20 Hz .. 20 kHz in 1/24 octave steps
@@ -225,6 +229,20 @@ inline std::string apoEmitConfig(const State & st, double srate,
         out += head;
     }
 
+    // Bypass means this layer does not exist, so nothing below this line is written -
+    // not the filters, not the output trim, not the Device scope.
+    //
+    // The test used to sit further down, after the Device and Preamp lines had already
+    // been emitted, so a "bypassed" chain still lowered the level by the output trim and
+    // still scoped whatever followed it in the file. Measured on the emitter: a bypassed
+    // state with a -3 dB trim wrote "Preamp: -3 dB" and no filters, which is a layer that
+    // is half there. Bypass now emits the comment header and nothing else, so a bypassed
+    // chain and a chain whose trim is 0 dB produce byte-identical files.
+    if (st.bypass) {
+        if (opt.comments) out += "# bypassed: no filters emitted\n";
+        return out;
+    }
+
     if (!opt.devicePattern.empty()) {
         out += "Device: ";
         out += opt.devicePattern;
@@ -237,18 +255,15 @@ inline std::string apoEmitConfig(const State & st, double srate,
     // whole track by the curve's peak boost whenever any band boosted. That
     // protected against clipping and broke the thing the user was doing -
     // raising a band is meant to raise that band, not to duck everything. The
-    // feature is gone; apoAutoHeadroomDb() survives only so the footer can warn
-    // that a curve will clip and point at the Output control.
+    // feature is gone; apoAutoHeadroomDb() survives only for the emitter matrix in
+    // src/test/ez_emit.cpp, which prints it beside the config it generates. The
+    // window's clip warning does NOT use it - that one reads apoPeakDb() from the
+    // same cascade the graph draws.
     const double preamp = st.outputGainDb;
     if (preamp != 0.0) {
         out += "Preamp: ";
         out += fmtCoef(preamp);
         out += " dB\n";
-    }
-
-    if (st.bypass) {
-        if (opt.comments) out += "# bypassed: no filters emitted\n";
-        return out;
     }
 
     Biquad sec[MAX_STAGES];
@@ -340,7 +355,11 @@ inline std::string apoEmitConfig(const State & st, double srate,
     // The audition goes last: it is applied to the chain's output, exactly where a person
     // would put a solo - after everything the EQ did. Nothing above this line changes when
     // it is set, so the listening config is the playing config plus one section.
-    if (opt.audition && !st.bypass) {
+    //
+    // No bypass test here: a bypassed chain returned above, so `st.bypass` is always 0 by
+    // the time this line is reached. (The caller still passes the audition in; it is the
+    // early return that keeps a bypassed chain from carrying a solo.)
+    if (opt.audition) {
         DesignSpec spec;
         spec.srate = srate;
         spec.type = opt.audition->type;

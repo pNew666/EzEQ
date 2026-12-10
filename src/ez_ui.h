@@ -42,6 +42,10 @@ void closeWindow();
 
 //! Replaces the window's state, e.g. after a preset was loaded. No-op when the
 //! window does not exist.
+//!
+//! One field is deliberately NOT replaced: `bypass`. It belongs to the layer rather than to
+//! a curve, so a caller cannot turn the layer off (or back on) by pushing a state that
+//! happens to carry a different value - see adoptState in ez_ui.cpp.
 void pushState(const ezeq::State & s);
 
 //! True while the window exists. The host uses this to decide whether a message
