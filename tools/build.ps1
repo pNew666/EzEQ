@@ -1,4 +1,4 @@
-# EzEQ build driver.
+﻿# EzEQ build driver.
 #
 #   powershell -File tools\build.ps1                 # build + run the self-test
 #   powershell -File tools\build.ps1 -Target build   # compile only
@@ -144,6 +144,8 @@ if ($Config -eq 'Release') {
 $targets = @(
     @{ Name = 'ez_verify'
        Srcs = @((Join-Path $SrcDir 'test\ez_verify.cpp')) }
+    @{ Name = 'ez_spectrum_test'
+       Srcs = @((Join-Path $SrcDir 'test\ez_spectrum_test.cpp'), (Join-Path $SrcDir 'ez_spectrum.cpp')) }
     @{ Name = 'ez_emit'
        Srcs = @((Join-Path $SrcDir 'test\ez_emit.cpp')) }
     # The application. Six translation units, one link. This is the only target
@@ -153,6 +155,7 @@ $targets = @(
        Srcs = @(
            (Join-Path $SrcDir 'ez_host.cpp'),
            (Join-Path $SrcDir 'ez_ui.cpp'),
+           (Join-Path $SrcDir 'ez_keys.cpp'),
            (Join-Path $SrcDir 'ez_state.cpp'),
            (Join-Path $SrcDir 'ez_bridge.cpp'),
            (Join-Path $SrcDir 'ez_platform.cpp'),
@@ -283,14 +286,17 @@ $ran = $null
 if ($Target -eq 'verify' -and $failed.Count -eq 0) {
     Log ""
     Log "[3/4] running the self-test"
-    $exe = Join-Path $BuildDir 'ez_verify.exe'
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $out = & $exe 2>&1
-    $code = $LASTEXITCODE
-    $sw.Stop()
-    $out | ForEach-Object { Log "      $_" }
-    Log "  exit $code in $([int]$sw.ElapsedMilliseconds) ms"
-    $ran = $code
+    $ran = 0
+    foreach ($name in 'ez_verify.exe', 'ez_spectrum_test.exe') {
+        $exe = Join-Path $BuildDir $name
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $out = & $exe 2>&1
+        $code = $LASTEXITCODE
+        $sw.Stop()
+        $out | ForEach-Object { Log "      $_" }
+        Log "  exit $code in $([int]$sw.ElapsedMilliseconds) ms"
+        if ($code -ne 0) { $ran = $code }
+    }
 } else {
     Log ""
     Log "[3/4] self-test skipped (target=$Target, failures=$($failed.Count))"

@@ -74,7 +74,10 @@ private:
 	bool openStream();
 	void closeStream();
 	void readPackets();
-	void analyse();
+	friend struct SpectrumTest;
+	bool pollAt(ULONGLONG now);
+	void analyse(unsigned h, ULONGLONG now);
+	void updateBin(int i, float target, float releaseStep, ULONGLONG now, double dtSec);
 	int  binFreq(int i) const;
 	//! Empties the picture: every bin to -120 dBFS and the analyser inactive. The one
 	//! place that decides what "nothing playing" looks like, so the two callers that can
@@ -125,6 +128,7 @@ private:
 	double   peakDb_ = -120.0;
 	ULONGLONG lastSignalMs_ = 0;
 	ULONGLONG lastFftMs_ = 0;
+	ULONGLONG lastDisplayMs_ = 0;
 	bool     active_ = false;
 	bool     everHadSignal_ = false;
 	wchar_t  error_[256] = {};

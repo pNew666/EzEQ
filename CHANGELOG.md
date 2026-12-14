@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0 — 2026-12-14
+
+### 中文
+
+- 右下角 **Shortcuts** 或 F1 打开快捷键设置，支持改键、清除、单项和全部复位。默认 Ctrl+Alt+1 / 2 / 3 切换 A / B / C，失焦或最小化时也生效。关闭 GLOBAL 可限制在窗口内使用。
+- Shift+单击多选，Ctrl+A 全选，Ctrl+C / V 跨槽复制粘贴，Delete 批量删除。Ctrl+Z 可撤销 64 步，一次拖动算一步。
+- 修复部分设备停播断包后频谱停留或突然消失的问题。优化连续微调增益时的界面刷新。
+
+**覆盖升级**　退出 EzEQ，把 `EzEQ-0.3.0-win64.zip` 解压到原目录并覆盖同名文件。保留原有配置、槽位和预设，无需卸载。
+
+### English
+
+- Open **Shortcuts** at the bottom right or press F1 to rebind, clear or reset keys. Ctrl+Alt+1 / 2 / 3 switch A / B / C even when minimized. Turn off GLOBAL for local use.
+- Shift-click to select multiple points, Ctrl+A to select all, Ctrl+C / V to copy across slots and Delete to remove a group. Ctrl+Z undoes up to 64 steps. Each drag counts once.
+- The spectrum fades when playback packets stop. Repeated gain adjustments skip unnecessary layout work.
+
+**Upgrade**　Quit EzEQ and extract `EzEQ-0.3.0-win64.zip` over the existing folder. Settings, slots and presets stay in place. No uninstall is needed.
+
 ## 0.2.9 — 2026-12-09
 
 One defect fix that only shows on some machines, three views of the window, a bypass

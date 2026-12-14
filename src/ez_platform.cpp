@@ -38,15 +38,11 @@ std::wstring exeDirectory() {
 	return p.substr(0, slash);
 }
 
-namespace {
-
 std::wstring iniPath() {
 	const std::wstring dir = exeDirectory();
 	if (dir.empty()) return std::wstring();
 	return dir + L"\\EzEQ.ini";
 }
-
-} // namespace
 
 void windowSizeLoad(int & w, int & h, int defW, int defH) {
 	const std::wstring ini = iniPath();

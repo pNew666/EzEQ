@@ -4,13 +4,63 @@ EzEQ
 A real-time, draggable equaliser curve, as a friendlier front end for
 Equalizer APO.
 
-This is version 0.2.8. The version is printed in the window, under the EzEQ name
+This is version 0.3.0. The version is printed in the window, under the EzEQ name
 in the top left, and it is also in the executable's own properties (right-click
 EzEQ.exe, Properties, Details), so you can tell which build is actually running -
 including after an upgrade that was supposed to overwrite the old one.
 
 License: GNU GPL v3 or later. The full text is in LICENSE.txt. The corresponding
 source code is https://github.com/pNew666/EzEQ. Copyright (C) 2026 pNew666.
+
+Upgrading from 0.2.9? Exit EzEQ and extract the entire ZIP over the
+existing folder. Keep your EzEQ.state, EzEQ.ini and presets. If the DLL
+is locked, reboot and finish copying before launching EzEQ again.
+
+New in 0.3.0
+    * Open Shortcuts at bottom right or press F1. Rebind or reset keys.
+      Ctrl+Alt+1/2/3 switch slots A/B/C even when minimised. Disable GLOBAL
+      for local use or change the binding if another app owns the key.
+    * Shift-click points to select a group, Ctrl+A to select all. Ctrl+C
+      and Ctrl+V copy points between slots within EzEQ. Pasting preserves
+      frequencies and can stack points. Groups exceeding 24 total are skipped.
+    * Ctrl+Z undoes up to 64 curve edits in this session. A drag is one edit.
+    * The spectrum now fades when the playback device stops sending packets.
+
+0.2.9 fixes the spectrum not clearing when playback stops on some machines, adds
+three views of the window, a bypass switch, and a pin for the window itself.
+
+    * Pausing or stopping playback left the last spectrum frame on screen
+      forever on some laptops. The analyser decides "nothing is playing" from the
+      audio it has just read, but it was re-reading the SAME window of samples
+      every frame when the device stopped delivering packets - a laptop codec
+      that idles its loopback, a USB DAC that suspends, a Bluetooth headset that
+      parks the link - so the stale window kept looking like music. It now only
+      analyses when new samples have actually arrived, and the picture falls
+      back to empty on the clock instead of waiting for audio that may never
+      come. A stream whose device goes away is also reopened instead of being
+      left dead.
+    * Three view buttons sit in the control bar, right of the bypass switch and
+      left of the preset dropdown. Full shows everything. Immersive hides the
+      floating band panel and the dynamic EQ panel beside it. Minimal keeps only
+      the control bar: no plot, no spectrum, and the audio capture is stopped,
+      which makes it the cheapest state this program has (measured 0.03-0.23% of
+      one core against 1-2% for the full view, and half the memory). The live
+      view is lit; hovering a button explains it. The view is remembered in
+      EzEQ.ini and does not travel with a preset.
+    * A BYPASS switch sits in the control bar, left of the three view buttons.
+      Clicking it takes the whole of EzEQ out of the audio path: the config file
+      is rewritten with nothing but comments - no filter lines, no output trim,
+      no plugin line, not even the device line - so what plays is the chain as
+      if EzEQ were not installed. The word lights while bypass is on. The round
+      knob is not the bypass state: it is the live indicator, green when EzEQ is
+      in the audio path and red when it is not. Bypass belongs to the layer
+      rather than to a curve, so switching A/B/C does not change it and it is
+      never written into a preset.
+    * Clicking the EzEQ name at the top left pins the window above every other
+      window; the name lights while it is pinned. The window's own dropdown list
+      and its Save As box are pinned with it, so neither ends up hidden behind
+      the window that is above everything. The pin is remembered in EzEQ.ini
+      next to the window size.
 
 0.2.8 fixes four things about dragging, all of them reported from use:
 
@@ -225,6 +275,9 @@ USING IT
     Double-click a point      delete it
     Drag the OUTPUT slider    overall output level, +/- 24 dB
                               (click anywhere on it to jump there)
+    Click BYPASS              take EzEQ out of the audio path, or back in
+    Click the EzEQ name       pin the window above every other window, or
+                              let it go
 
 The three knobs under the graph are FREQ, GAIN and Q for the selected point.
 Each one responds to the wheel on its own: put the pointer on GAIN and the
@@ -297,6 +350,13 @@ preference.
 The OUTPUT slider is the one on the right edge of the graph. It is not a
 per-band setting - it moves the whole curve up and down, and it is what you
 reach for when a boost has pushed the signal into clipping.
+
+The top bar, left to right: the EzEQ name (click it to pin the window), the
+BYPASS switch, the three view buttons, the preset dropdown, four icon buttons,
+and the A/B/C tabs at the right end. The bypass switch and the view buttons
+were added in this version, which is also why the window will not go narrower
+than 780 px: below that the A/B/C tabs would be narrower than the letters in
+them.
 
 Above the graph, the preset dropdown is followed by three icon buttons:
 
@@ -391,6 +451,9 @@ Two details that are on purpose rather than accidents:
       and that looks exactly like the program failing to start.
 
 To forget the position, close EzEQ and delete the pos= line from EzEQ.ini.
+
+The pin is saved in the same file as topmost=1. Delete that line, or click the
+EzEQ name once before closing, and the window opens unpinned next time.
 
 
 UPGRADING FROM AN EARLIER VERSION

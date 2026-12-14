@@ -29,6 +29,10 @@ const double kSilenceDb = -60.0;
 const ULONGLONG kActiveHoldMs = 1200;
 //! Peak-hold decay, dB per second.
 const double kHoldDecayDbPerSec = 12.0;
+const ULONGLONG kStallGraceMs = 80;
+const double kFrameSec = 0.033;
+const float kRelease = 0.22f;
+const float kFloorDb = -120.f;
 
 inline void release(void * p)
 {
@@ -74,9 +78,7 @@ void fft(float * re, float * im, int n)
 Spectrum::Spectrum()
 {
 	ring_.assign(kRing, 0.f);
-	std::memset(db_, 0, sizeof(db_));
-	std::memset(hold_, 0, sizeof(hold_));
-	for (int i = 0; i < kBins; ++i) { db_[i] = -120.f; hold_[i] = -120.f; }
+	clearDisplay();
 }
 
 Spectrum::~Spectrum()
@@ -138,7 +140,7 @@ bool Spectrum::start()
 	active_ = false;
 	everHadSignal_ = false;
 	lastSignalMs_ = 0;
-	lastFftMs_ = 0;
+	lastFftMs_ = lastDisplayMs_ = 0;
 	peakDb_ = -120.0;
 	error_[0] = 0;
 
@@ -383,7 +385,11 @@ ULONGLONG Spectrum::silentMs() const
 bool Spectrum::poll()
 {
 	if (!running_.load()) return false;
-	const ULONGLONG now = nowMs();
+	return pollAt(nowMs());
+}
+
+bool Spectrum::pollAt(ULONGLONG now)
+{
 
 	// At most one analysis per call, and only when a whole window of NEW audio has
 	// arrived.
@@ -408,8 +414,8 @@ bool Spectrum::poll()
 	if (h != lastHead_ && h - t >= unsigned(fftN_)) {
 		lastHead_ = h;
 		const bool wasActive = active_;
-		analyse();
-		lastFftMs_ = now;
+		analyse(h, now);
+		lastFftMs_ = lastDisplayMs_ = now;
 		// Silence must not repaint, or a paused player costs a repaint per frame.
 		// The FFT still runs (0.045 ms) so returning audio is noticed next frame.
 		if (active_) return true;
@@ -417,28 +423,48 @@ bool Spectrum::poll()
 		return false;
 	}
 
-	// No new samples: nothing to analyse, and the picture has to come down on the clock
-	// rather than on the audio, because the audio may never arrive again. This is the
-	// branch a device that stops delivering packets lands in, and the reason it clears
-	// the bins itself instead of only dropping `active_`: the UI asks nothing but db()
-	// and hold(), so a picture left in the arrays would stay on screen.
-	if (active_ && lastSignalMs_ && now - lastSignalMs_ > kActiveHoldMs) {
+	// A sleeping endpoint delivers no silent windows. Ignore packet jitter,
+	// then release on the UI clock without refreshing the signal deadline.
+	if (!active_) return false;
+	if (now - lastSignalMs_ > kActiveHoldMs) {
 		clearDisplay();
 		return true;
 	}
-	return false;
+	const ULONGLONG start = lastFftMs_ + kStallGraceMs;
+	if (now <= start || now <= lastDisplayMs_) return false;
+	const ULONGLONG from = lastDisplayMs_ > start ? lastDisplayMs_ : start;
+	const double elapsed = double(now - from) / 1000.0;
+	const float step = float(1.0 - std::pow(1.0 - kRelease, elapsed / kFrameSec));
+	const double dtSec = double(now - lastDisplayMs_) / 1000.0;
+	for (int i = 0; i < kBins; ++i)
+		updateBin(i, kFloorDb, step, now, dtSec);
+	lastDisplayMs_ = now;
+	peakDb_ = kFloorDb;
+	return true;
+}
+
+void Spectrum::updateBin(int i, float target, float releaseStep, ULONGLONG now, double dtSec)
+{
+	db_[i] += (target > db_[i] ? 0.65f : releaseStep) * (target - db_[i]);
+	if (db_[i] >= hold_[i]) {
+		hold_[i] = db_[i];
+		holdAt_[i] = now;
+	} else {
+		hold_[i] -= float(kHoldDecayDbPerSec * dtSec);
+		if (hold_[i] < db_[i]) hold_[i] = db_[i];
+		if (hold_[i] < kFloorDb) hold_[i] = kFloorDb;
+	}
 }
 
 void Spectrum::clearDisplay()
 {
 	active_ = false;
-	for (int i = 0; i < kBins; ++i) { db_[i] = -120.f; hold_[i] = -120.f; }
+	for (int i = 0; i < kBins; ++i) { db_[i] = hold_[i] = kFloorDb; }
 }
 
-void Spectrum::analyse()
+void Spectrum::analyse(unsigned h, ULONGLONG now)
 {
 	ensureBuffers();
-	const unsigned h = head_.load(std::memory_order_acquire);
 	unsigned t = tail_.load(std::memory_order_relaxed);
 	// If we fell far behind (a stall, a modal dialog), jump forward instead of
 	// chewing through a backlog of stale audio.
@@ -469,8 +495,7 @@ void Spectrum::analyse()
 	// stopping the music fades out exactly as it did.
 	peakDb_ = 20.0 * std::log10(double(peak) > 1e-9 ? double(peak) : 1e-9);
 	{
-		const ULONGLONG idleNow = nowMs();
-		const bool fading = active_ && lastSignalMs_ && idleNow - lastSignalMs_ <= kActiveHoldMs;
+		const bool fading = active_ && lastSignalMs_ && now - lastSignalMs_ <= kActiveHoldMs;
 		if (peakDb_ <= kSilenceDb && !fading) {
 			clearDisplay();
 			return;
@@ -485,9 +510,7 @@ void Spectrum::analyse()
 		mag_[i] = std::sqrt(fftReal_[i] * fftReal_[i] + fftImag_[i] * fftImag_[i]) * scale;
 
 	const double binHz = double(rate_) / double(fftN_);
-	const ULONGLONG now = nowMs();
-	const double dtSec = lastFftMs_ ? double(now - lastFftMs_) / 1000.0 : 0.033;
-	double top = -120.0;
+	const double dtSec = lastDisplayMs_ ? double(now - lastDisplayMs_) / 1000.0 : kFrameSec;
 	for (int i = 0; i < kBins; ++i) {
 		const double f = double(binFreq(i));
 		// Interpolate between the two neighbouring FFT bins instead of taking the
@@ -504,30 +527,12 @@ void Spectrum::analyse()
 		const double d0 = 20.0 * std::log10(double(mag_[b0]) > 1e-9 ? double(mag_[b0]) : 1e-9);
 		const double d1 = 20.0 * std::log10(double(mag_[b0 + 1]) > 1e-9 ? double(mag_[b0 + 1]) : 1e-9);
 		const double dbv = d0 + (d1 - d0) * (frac < 0.0 ? 0.0 : (frac > 1.0 ? 1.0 : frac));
-		// Fast attack, slow release: what EQuart does, and what keeps a
-		// spectrum readable instead of flickering.
-		const float target = float(dbv);
-		db_[i] = (target > db_[i]) ? db_[i] + 0.65f * (target - db_[i])
-		                           : db_[i] + 0.22f * (target - db_[i]);
-		// Peak hold falls at a fixed dB/s so a brief resonance stays readable.
-		if (db_[i] >= hold_[i]) {
-			hold_[i] = db_[i];
-			holdAt_[i] = now;
-		} else {
-			hold_[i] -= float(kHoldDecayDbPerSec * dtSec);
-			if (hold_[i] < db_[i]) hold_[i] = db_[i];
-			if (hold_[i] < -120.f) hold_[i] = -120.f;
-		}
-		if (db_[i] > top) top = db_[i];
+		updateBin(i, float(dbv), kRelease, now, dtSec);
 	}
 	if (peakDb_ > kSilenceDb) {
-		lastSignalMs_ = nowMs();
+		lastSignalMs_ = now;
 		active_ = true;
 		everHadSignal_ = true;
-	} else if (active_ && lastSignalMs_ && nowMs() - lastSignalMs_ > kActiveHoldMs) {
-		// Cleared here, not only in the no-fresh-samples branch: a paused player
-		// keeps delivering silent packets, so that branch never runs.
-		active_ = false;
 	}
 }
 

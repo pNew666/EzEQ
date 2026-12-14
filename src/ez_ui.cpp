@@ -58,11 +58,15 @@
 #include "ez_platform.h"
 #include "ez_log.h"
 #include "ez_spectrum.h"
+#include "ez_keys.h"
+#include "ez_edits.h"
+#include "ez_theme.h"
 
 #pragma comment(lib, "gdiplus.lib")
 
 using namespace Gdiplus;
 using namespace ezeq;
+using namespace ezeq::theme;
 
 namespace {
 
@@ -79,51 +83,6 @@ void ensureGdiplus() {
 // ===========================================================================
 // Theme
 // ===========================================================================
-const Color kBg          (255, 22, 24, 29);
-const Color kGraphBg     (255, 16, 17, 21);
-const Color kGridMajor   (255, 46, 49, 58);
-const Color kGridMinor   (255, 31, 33, 40);
-const Color kText        (255, 214, 218, 226);
-const Color kTextDim     (255, 128, 134, 148);
-const Color kAccent      (255, 232, 178, 44);   // the composite curve
-//! The same amber, one step down, for text that is in the amber family but is not
-//! something you can act on: the section headings inside the preset list.
-//!
-//! They were drawn in kAccent like every other row, so "-------- saved --------"
-//! read as a preset whose name happened to have dashes in it. Dimming alone would
-//! not have been enough - a heading has to look different at a glance, not on
-//! inspection - so the heading also carries a longer dash run. 150,116,34 is the
-//! amber at ~63% over the list background: still recognisably the same hue, clearly
-//! one rank below a real entry.
-const Color kAccentMuted (255, 150, 116, 34);
-const Color kPanelBg     (255, 28, 30, 36);
-const Color kPanelEdge   (255, 44, 47, 56);
-//! Fill of a control that is drawn rather than left to the system: the two band
-//! dropdowns, the preset dropdown, the three header icon buttons and the power
-//! switch.
-//!
-//! The window was previously a dark shell with light native controls bolted on
-//! (Save, Save As, Delete, the preset combo), and those controls were the reason
-//! the two band dropdowns were drawn in system colours. Once every control is
-//! drawn, that reason is gone and the controls should match the window: near
-//! black, a hair darker than the panel they sit on, so an unfocused field does not
-//! float. Text on top is kAccent, which is the same amber the curve uses.
-const Color kCtrlBg      (255, 20, 22, 27);
-const Color kCtrlEdge    (255, 48, 52, 62);
-//! Hover / selected row inside a dropped list. The amber becomes the BACKGROUND
-//! and the text goes dark: amber text on a light amber tint is the one pairing in
-//! this palette that has almost no contrast.
-const Color kCtrlHotText (255, 26, 20, 8);
-//! The two states of the bypass switch's knob, which is also this window's only
-//! "is EzEQ in the audio path" indicator.
-//!
-//! Green is the colour the footer used to print "LIVE - Equalizer APO" in and red is the
-//! one it reserves for "what you see is not what you hear". The knob took the sentence's
-//! job, so it takes the colours with it: one indicator, one place, and it is visible in
-//! the minimal view where there is no footer at all.
-const Color kLiveOn      (255, 120, 214, 140);
-const Color kLiveOff     (255, 232,  92,  92);
-
 // Default window rectangle. Deliberately the OUTER size, because that is what
 // CreateWindowExW and GetWindowRect deal in, and mixing the two is how a window
 // ends up a few pixels different on every launch.
@@ -812,6 +771,7 @@ const ULONGLONG kSettleIdleMs    = 120;
 //! the exact schedule it had, at the exact cost it had.
 const UINT_PTR kTimerSettle  = 1;
 const UINT_PTR kTimerRepaint = 2;
+const UINT_PTR kTimerEditNotice = 3;
 
 //! How often the analyser is allowed to run, in ms.
 //!
@@ -1014,6 +974,9 @@ struct App {
 	//! this frame's value.
 	double peakDb = 0.0;
 	EditModel model;
+	Shortcuts shortcuts;
+	CurveEdits edits;
+	std::string editNotice;
 	PresetStore presets;
 
 	//! Loopback analyser. Deliberately locked to the default render endpoint:
@@ -1154,6 +1117,7 @@ struct App {
 	int     hoverMode = -1;
 	//! The pointer is over the bypass switch (hover feedback + its tooltip).
 	bool    hoverBypass = false;
+	bool    hoverKeys = false;
 	//! The window is pinned above every other one. A window preference, so it lives in
 	//! EzEQ.ini beside the size and position rather than in a preset (see iniLoadTopmost).
 	bool    topmost = false;
@@ -1435,7 +1399,16 @@ void applyState(App & a, const State & s);
 //! measured at 5.65-6.19 ms, so writing at drag rate would have the audio side
 //! re-parsing a filter chain a third of the time, for a point that has already
 //! moved on. The settle timer flushes once the edits stop.
+static bool analyserWanted(const App &a);
 void commit(App & a) {
+	// A paste, undo or slot change may also remove the last spectrum consumer.
+	if (a.spectrumStarted && !analyserWanted(a)) {
+		a.spectrum.stop();
+		a.spectrumStarted = false;
+	}
+	if (a.btnSpectrum && a.edits.last.state.analysisOn != a.model.state().analysisOn)
+		InvalidateRect(a.btnSpectrum,nullptr,FALSE);
+	a.edits.observe(a.model.state(), a.activeSlot);
 	a.model.commit();
 	// Stamping the edit time is what lets the settle timer tell a pause from a
 	// drag that is merely between two mouse-moves.
@@ -1882,58 +1855,11 @@ static bool apoAudible() {
 //! The knob's colour is the live indicator (see apoAudible), so one control reports two
 //! independent things without either hiding the other: where the knob sits is the user's
 //! choice, what colour it is is the bridge's state.
-static void paintBypassSwitch(Graphics & g, const RECT & r, bool on, bool live, bool hot) {
-	const REAL w = (REAL)(r.right - r.left);
-	const REAL h = (REAL)(r.bottom - r.top);
-	const REAL rad = h / 2.f;
-	const REAL inset = 5.f;
-	const REAL knob = h - inset * 2.f;
-	const REAL gap = 4.f;
-
-	// The pen sits half a pixel in, so the outline is one pixel wide and lands on the
-	// pixel grid rather than feathering across two.
-	const REAL x0 = (REAL)r.left + 0.5f, y0 = (REAL)r.top + 0.5f;
-	const REAL ww = w - 1.f, hh = h - 1.f;
-	const REAL d = rad * 2.f - 1.f;
-	GraphicsPath p;
-	p.AddArc(x0, y0, d, d, 180.f, 90.f);
-	p.AddArc(x0 + ww - d, y0, d, d, 270.f, 90.f);
-	p.AddArc(x0 + ww - d, y0 + hh - d, d, d, 0.f, 90.f);
-	p.AddArc(x0, y0 + hh - d, d, d, 90.f, 90.f);
-	p.CloseFigure();
-
-	SolidBrush bg(hot ? Color(255, 41, 44, 53) : kCtrlBg);
-	g.FillPath(&bg, &p);
-	// The rim lights with the word: a bypassed layer is the state worth noticing, and the
-	// switch is the only place it is visible in the minimal view.
-	Pen rim(on ? kAccent : kCtrlEdge, on ? 1.6f : 1.0f);
-	g.DrawPath(&rim, &p);
-
-	FontFamily ff(L"Segoe UI");
-	Font f(&ff, 10.0f, FontStyleBold, UnitPixel);
-	StringFormat sf;
-	sf.SetFormatFlags(StringFormatFlagsNoWrap);
-	sf.SetAlignment(StringAlignmentCenter);
-	sf.SetLineAlignment(StringAlignmentCenter);
-	const REAL tw = w - knob - gap - inset * 2.f;
-	const RectF tr(on ? (REAL)r.left + inset : (REAL)r.left + inset + knob + gap,
-	               (REAL)r.top, tw, h);
-	SolidBrush ink(on ? kAccent : kTextDim);
-	g.DrawString(L"BYPASS", -1, &f, tr, &sf, &ink);
-
-	const REAL kx = on ? ((REAL)r.right - inset - knob) : ((REAL)r.left + inset);
-	const REAL ky = (REAL)r.top + inset;
-	SolidBrush kb(live ? kLiveOn : kLiveOff);
-	g.FillEllipse(&kb, kx, ky, knob, knob);
-	Pen kr(Color(255, 12, 13, 16), 1.0f);
-	g.DrawEllipse(&kr, kx + 0.5f, ky + 0.5f, knob - 1.f, knob - 1.f);
-}
-
 //! The bypass switch, over the cached header - for the same reason as the mode buttons
 //! beside it: the header is in the static layer, and a control painted into it would have
 //! to invalidate that whole layer on every hover.
 static void drawBypassSwitch(Graphics & g, App & a, const HeaderGeom & hg) {
-	paintBypassSwitch(g, hg.bypass, a.model.state().bypass != 0, apoAudible(), a.hoverBypass);
+	paintSwitch(g, hg.bypass, L"BYPASS", a.model.state().bypass != 0, apoAudible() ? kLiveOn : kLiveOff, a.hoverBypass);
 }
 
 //! One drawn field: fill, frame, text and the arrow that says it opens a list.
@@ -2952,6 +2878,7 @@ void drawNodes(Graphics & g, App & a, const Layout & L) {
 		const Band & band = s.bands[b];
 		const bool active = (b == s.activeBand);
 		const bool hovered = (b == a.hoverBand);
+		const bool marked = a.edits.selection && (a.edits.selected(s) & CurveEdits::bit(b));
 		const double x = freqToX(clampf(band.freq, (float)kFMin, (float)kFMax), gr);
 		const double y = dbToY(clampf(band.gainDb, (float)-kDbRange, (float)kDbRange), gr);
 
@@ -2966,6 +2893,10 @@ void drawNodes(Graphics & g, App & a, const Layout & L) {
 		Pen edge(Color(255, 12, 13, 16), 1.6f);
 		g.DrawEllipse(&edge, (REAL)(x - r), (REAL)(y - r), (REAL)(r * 2), (REAL)(r * 2));
 
+		if (marked) {
+			Pen ring(kAccent, 1.6f);
+			g.DrawEllipse(&ring, (REAL)x-r-3, (REAL)y-r-3, 2*r+6, 2*r+6);
+		}
 		pfc::string8 num; num << (b + 1);
 		SolidBrush tb(Color(255, 16, 17, 21));
 		RectF rt((REAL)(x - 10), (REAL)(y - 8), 20.f, 16.f);
@@ -3726,7 +3657,7 @@ static void buildFooter(App & a, FooterText & t) {
 		   << " dB - lower Output   n=" << writes;
 	}
 
-	t.left = left;
+	t.left = a.editNotice.empty() ? left.get_ptr() : a.editNotice.c_str();
 	t.rt = rt;
 	// Red is reserved for "what you see is not what you hear". Both of these
 	// conditions qualify, and neither is recoverable by touching the curve.
@@ -3744,7 +3675,11 @@ static void buildFooter(App & a, FooterText & t) {
 //!
 //! Coordinates are the window's, not the band's: the layer's Graphics arrives
 //! translated into the band, so this paints in the same space it always did.
-static void paintFooter(Graphics & g, const Layout & L, const FooterText & t) {
+static RECT shortcutRect(const Layout &L) {
+	return {L.footer.right-94, L.footer.top+1, L.footer.right, L.footer.bottom-1};
+}
+
+static void paintFooter(Graphics & g, const Layout & L, const FooterText & t, bool conflict, bool hot) {
 	FontFamily ff(L"Segoe UI");
 	Font f(&ff, 11.0f, FontStyleRegular, UnitPixel);
 	SolidBrush tb(kTextDim);
@@ -3764,11 +3699,29 @@ static void paintFooter(Graphics & g, const Layout & L, const FooterText & t) {
 	// below is audible" is about 270 px, so it was cut off mid-sentence - the
 	// one message in the window that has to be readable in full.
 	const int kLeftColX  = 10;    // from footer.left
-	const int kLeftColW  = 300;
+	const int kLeftColW  = (L.client.right < 880 && left.length() < 48) ? 248 : 300;
 	const int kGap       = 8;
 
 	const REAL midX = (REAL)(L.footer.left + kLeftColX + kLeftColW + kGap);
-	const REAL midW = (REAL)(L.footer.right - kGap) - midX;
+	const RECT button = shortcutRect(L);
+	const REAL midW = (REAL)(button.left - kGap) - midX;
+	SolidBrush keyBg(hot ? Color(255,41,44,53) : kCtrlBg);
+	Pen edge(hot ? kAccent : kCtrlEdge);
+	g.FillRectangle(&keyBg, (INT)button.left,(INT)button.top,94,24);
+	g.DrawRectangle(&edge,(INT)button.left,(INT)button.top,93,23);
+	const REAL x=(REAL)button.left+9.f, y=(REAL)button.top+6.f;
+	Pen keyInk(conflict ? kLiveOff : kAccent,1.1f);
+	g.DrawRectangle(&keyInk,x,y,18.f,12.f);
+	for (int row=0;row<2;++row)
+		for (int col=0;col<5;++col)
+			g.DrawLine(&keyInk,x+2+3*col,y+3+3*row,x+3+3*col,y+3+3*row);
+	g.DrawLine(&keyInk,x+5,y+9,x+13,y+9);
+	SolidBrush keyLabel(conflict ? kLiveOff : kAccent);
+	Font keyFont(&ff,12.f,FontStyleRegular,UnitPixel);
+	StringFormat keyFmt;
+	keyFmt.SetLineAlignment(StringAlignmentCenter);
+	g.DrawString(conflict ? L"Shortcuts !" : L"Shortcuts",-1,&keyFont,
+	             RectF(x+23.f,(REAL)button.top,62.f,24.f),&keyFmt,&keyLabel);
 
 	RectF r((REAL)(L.footer.left + kLeftColX), (REAL)(L.footer.top + 5), (REAL)kLeftColW, 16.f);
 	g.DrawString(pfc::stringcvt::string_wide_from_utf8(left), -1, &f, r, &fmtDefault(), &tb);
@@ -3783,28 +3736,6 @@ static void paintFooter(Graphics & g, const Layout & L, const FooterText & t) {
 
 //! Paints the whole window into a memory bitmap and blits once, so resizing is
 //! smooth instead of showing torn frames.
-// ---------------------------------------------------------------------------
-// Dark title bar.
-//
-// The client area is hand-painted dark, so the only light surface left on either
-// window was the system frame drawn above it - a white caption strip on top of a
-// near-black panel. That is the one part of "make it match the main window" that
-// painting cannot reach, because the caption belongs to DWM.
-//
-// The attribute number moved: 20 (DWMWA_USE_IMMERSIVE_DARK_MODE) on current
-// Windows, 19 on the 1809-era builds where it was introduced undocumented. Both
-// are tried rather than branching on a version check, because a build number
-// test would have to be right about which release changed it and this does not.
-// Failure is ignored on purpose: an older Windows that does not know the
-// attribute simply keeps its light caption, which is what it had before.
-// ---------------------------------------------------------------------------
-void applyDarkTitleBar(HWND h) {
-	if (!h) return;
-	const BOOL on = TRUE;
-	if (FAILED(DwmSetWindowAttribute(h, 20, &on, sizeof(on))))
-		DwmSetWindowAttribute(h, 19, &on, sizeof(on));
-}
-
 // ---------------------------------------------------------------------------
 // The output trim slider, painted like the rest of the window.
 //
@@ -4208,7 +4139,7 @@ static bool renderFooterLayer(App & a, const Layout & L, int W, int H) {
 		g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 		g.SetPixelOffsetMode(PixelOffsetModeHalf);
 		g.TranslateTransform(0.f, (REAL)(-band.top));
-		paintFooter(g, L, t);
+		paintFooter(g, L, t, a.shortcuts.conflict(), a.hoverKeys);
 	}
 	return true;
 }
@@ -5408,6 +5339,7 @@ void refreshControls(App & a) {
 //! stored slots cannot disagree with each other either.
 static void adoptState(App & a, const State & s) {
 	const int32_t bypass = a.model.state().bypass ? 1 : 0;
+	a.edits.selection = 0;
 	a.model.state() = s;
 	a.model.state().bypass = bypass;
 }
@@ -5575,6 +5507,7 @@ int newBandAt(App & a, POINT pt, const Layout & L) {
 	p.dynRangeBelowDb = 0.0f;
 	p.dynReserved = 0;
 
+	a.edits.selection = 0;
 	const int at = pointInsert(s, p);
 	if (at < 0) return -1;
 	s.activeBand = at;
@@ -5588,6 +5521,7 @@ int newBandAt(App & a, POINT pt, const Layout & L) {
 void removeBandAt(App & a, int idx) {
 	State & s = a.model.state();
 	if (idx < 0 || idx >= livePoints(s)) return;
+	a.edits.selection = 0;
 	pointErase(s, idx);
 	commit(a);
 	refreshControls(a);
@@ -5707,27 +5641,6 @@ HBRUSH promptEditBrush() {
 
 //! One button. Save is the affirmative one, so it gets the brighter surface and
 //! the warm text; Cancel stays quiet.
-void promptDrawButton(Graphics & g, int which, const wchar_t * label, bool hot, bool down) {
-	const RECT r = promptBtnRect(which);
-	const bool primary = (which == 0);
-	RectF rf((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top));
-
-	Color bg;
-	if (primary) bg = down ? Color(255, 92, 78, 30) : (hot ? Color(255, 74, 64, 26) : Color(255, 58, 52, 26));
-	else         bg = down ? Color(255, 34, 37, 44) : (hot ? Color(255, 48, 52, 63) : Color(255, 40, 43, 51));
-
-	SolidBrush b(bg);
-	g.FillRectangle(&b, rf);
-	Pen edge(primary ? Color(255, 176, 148, 64) : Color(255, 72, 77, 92), 1.0f);
-	g.DrawRectangle(&edge, (INT)r.left, (INT)r.top, (INT)(r.right - r.left) - 1, (INT)(r.bottom - r.top) - 1);
-
-	FontFamily ff(L"Segoe UI");
-	Font f(&ff, 12.0f, FontStyleRegular, UnitPixel);
-	StringFormat c; c.SetAlignment(StringAlignmentCenter); c.SetLineAlignment(StringAlignmentCenter);
-	SolidBrush tb(primary ? Color(255, 244, 214, 128) : Color(255, 196, 203, 218));
-	g.DrawString(label, -1, &f, rf, &c, &tb);
-}
-
 //! The whole dialog, painted with the same palette as the main window.
 void promptPaint(HWND h) {
 	PAINTSTRUCT ps;
@@ -5755,8 +5668,8 @@ void promptPaint(HWND h) {
 		SolidBrush yb(Color(255, 240, 200, 90));
 		g.DrawString(L"Save this curve as:", -1, &fLbl, rl, &fmtDefault(), &yb);
 
-		promptDrawButton(g, 0, L"Save", g_prompt.hot == 0, g_prompt.down == 0);
-		promptDrawButton(g, 1, L"Cancel", g_prompt.hot == 1, g_prompt.down == 1);
+		dialogButton(g, promptBtnRect(0), true, L"Save", g_prompt.hot == 0, g_prompt.down == 0);
+		dialogButton(g, promptBtnRect(1), false, L"Cancel", g_prompt.hot == 1, g_prompt.down == 1);
 	}
 	BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
 	SelectObject(mem, old);
@@ -6009,6 +5922,7 @@ void onSave(App & a, bool asNew) {
 	// loading it back brought the old name with it. Nothing on screen revealed
 	// that until a full save/load round trip.
 	copyName(s.name, name.get_ptr());
+	a.edits.last.state = s;
 
 	// A preset describes the sound, not whether the layer happened to be bypassed when it
 	// was saved. The file is written with bypass off for the same reason the view mode is
@@ -6049,19 +5963,11 @@ void onSpectrumToggle(App & a) {
 	State & s = a.model.state();
 	s.analysisOn = s.analysisOn ? 0 : 1;
 	logLine("ui: analyser %s", s.analysisOn ? "on" : "off");
-	// The stream is stopped only when nothing else needs it: a dynamic band's meter is fed from
-	// the same FFT, and the plug-in keeps applying the dynamics with the picture hidden.
-	if (!analyserWanted(a)) {
-		a.spectrum.stop();
-		a.spectrumStarted = false;
-	} else if (s.analysisOn) {
-		a.spectrumStarted = false;   // reopened lazily on the next tick
-	}
+	if (s.analysisOn && !a.spectrum.running()) a.spectrumStarted = false;
 	// The plot has to be repainted either way: with the picture gone the fill has to come off,
 	// with it back the fill has to appear.
 	a.patchValid = false;
 	commit(a);                 // part of the state, so it travels with the preset
-	if (a.btnSpectrum) InvalidateRect(a.btnSpectrum, nullptr, FALSE);
 	InvalidateRect(a.hwnd, nullptr, FALSE);
 }
 
@@ -6077,6 +5983,7 @@ void onDelete(App & a) {
 		logLine("preset: deleted '%s'", (const char *)a.model.state().name);
 		// The curve stays as it is; only its name no longer exists on disk.
 		a.model.state().name[0] = 0;
+		a.edits.last.state.name[0] = 0;
 		break;
 	}
 	layoutChildren(a);   // the island pointed at the band that just went away
@@ -6218,6 +6125,13 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 		InvalidateRect(a.hwnd, &hint, FALSE);
 	}
 
+	const bool hkeys = !minimalView(a) && insideRect(shortcutRect(L),pt);
+	if (hkeys != a.hoverKeys) {
+		a.hoverKeys=hkeys;
+		a.footKey.reset();
+		RECT r=shortcutRect(L);
+		InvalidateRect(a.hwnd,&r,FALSE);
+	}
 	if (hb != a.hoverBand || hk != a.hoverKnob || hs != a.hoverOutSlider || hsl != a.hoverSlot ||
 	    hmode != a.hoverMode || hbp != a.hoverBypass) {
 		// Logged on transitions only, never per mouse move.
@@ -6320,6 +6234,15 @@ void onLButtonDown(App & a, POINT pt, int mods) {
 	// Ctrl-click a node still turns it dynamic (or static again): the island's DYN field is
 	// the discoverable way in, this is the shortcut while the graph is what you are
 	// looking at, and it is how the acceptance test turns a band on.
+	if ((mods & MK_SHIFT) && n >= 0 && !(mods & MK_CONTROL)) {
+		State &s = a.model.state();
+		a.edits.toggle(s,n);
+		a.edits.last.state.activeBand = s.activeBand;
+		refreshControls(a);
+		InvalidateRect(a.hwnd,nullptr,FALSE);
+		return;
+	}
+	if (n >= 0) a.edits.selection = 0;
 	if ((mods & MK_CONTROL) && n >= 0) {
 		a.model.state().activeBand = n;
 		toggleBandDynamic(a, n);
@@ -6344,6 +6267,7 @@ void onLButtonDown(App & a, POINT pt, int mods) {
 	{
 		const int rh = hitTestRangeHandle(a, L, pt);
 		if (rh >= 0) {
+			a.edits.selection = 0;
 			a.model.state().activeBand = rh;
 			a.dragRange = true;
 			a.dragOrigin = pt;
@@ -6396,15 +6320,24 @@ void onLButtonUp(App & a) {
 	// activation handler cover that.
 	if (a.listenHold) {
 		a.listenHold = false;
-		ReleaseCapture();
 		stopListen(a);
 	}
-	if (a.dragDynSlider >= 0) { ReleaseCapture(); a.dragDynSlider = -1; commit(a); refreshControls(a); InvalidateRect(a.hwnd, nullptr, FALSE); }
-	if (a.dragRange) { ReleaseCapture(); a.dragRange = false; commit(a); refreshControls(a); InvalidateRect(a.hwnd, nullptr, FALSE); }
-	if (a.activeKnob >= 0) { ReleaseCapture(); a.activeKnob = -1; InvalidateRect(a.hwnd, nullptr, FALSE); }
-	if (a.dragOutSlider) { ReleaseCapture(); a.dragOutSlider = false; InvalidateRect(a.hwnd, nullptr, FALSE); }
+	if (a.dragDynSlider >= 0) { a.dragDynSlider = -1; commit(a); refreshControls(a); InvalidateRect(a.hwnd, nullptr, FALSE); }
+	if (a.dragRange) { a.dragRange = false; commit(a); refreshControls(a); InvalidateRect(a.hwnd, nullptr, FALSE); }
+	if (a.activeKnob >= 0) {
+		if (a.activeKnob == 0) {
+			State &s = a.model.state();
+			const int b = selIndex(s);
+			if (hasSelection(s) && (s.activeBand = pointResort(s,b)) != b) {
+				a.edits.selection = 0;
+				commit(a);
+			}
+		}
+		a.activeKnob = -1;
+		InvalidateRect(a.hwnd, nullptr, FALSE);
+	}
+	if (a.dragOutSlider) { a.dragOutSlider = false; InvalidateRect(a.hwnd, nullptr, FALSE); }
 	if (a.dragNode) {
-		ReleaseCapture();
 		// Settle the ordering now that the drag is over. Doing this while the
 		// pointer is still moving would renumber points under the user's finger,
 		// so the list is allowed to be transiently out of order during a drag and
@@ -6506,6 +6439,8 @@ void onMouseWheel(App & a, POINT pt, int delta, int mods) {
 			// and the drag feel like one control rather than two.
 			s.bands[b].freq = clampf((float)(s.bands[b].freq * std::pow(1.15, notches * fine)),
 			                         (float)kFMin, (float)kFMax);
+			a.edits.selection = 0;
+			s.activeBand = pointResort(s,b);
 		} else if (hk == 1) {
 			s.bands[b].gainDb = clampf(s.bands[b].gainDb + 0.5f * notches * fine,
 			                           (float)-kDbRange, (float)kDbRange);
@@ -6550,7 +6485,7 @@ void onMouseWheel(App & a, POINT pt, int delta, int mods) {
 		                    pt.y >= L.graph.top  && pt.y < L.graph.bottom;
 		if (!inPlot) return;
 	}
-	if (n >= 0) s.activeBand = n;
+	if (n >= 0) { a.edits.selection = 0; s.activeBand = n; }
 	if (!hasSelection(s)) return;   // flat curve: nothing to sharpen or steepen
 	const int b = (n >= 0) ? n : selIndex(s);
 
@@ -6580,49 +6515,87 @@ void onMouseWheel(App & a, POINT pt, int delta, int mods) {
 	InvalidateRect(a.hwnd, nullptr, FALSE);
 }
 
-void onKeyDown(App & a, WPARAM key) {
-	// While a band is being auditioned the point list must not move: Delete or an arrow key
-	// would renumber the band whose filter the config is soloing, and the shading would then
-	// point at a different band until the button is released. The hold is a couple of
-	// seconds, so swallowing the keys is the least surprising answer.
-	if (a.listenBand >= 0) return;
-	// The minimal view shows no curve, so there is no selected point to nudge and nothing
-	// on screen that would move when an arrow key changed it. Writing the config anyway
-	// would be an edit the user cannot see being made.
-	if (minimalView(a)) return;
-	State & s = a.model.state();
-	// The old guard here was `a.edName == GetFocus()` - arrow keys must not move a
-	// band while the user is typing a preset name. That edit box is gone and the
-	// main window no longer has an EDIT control at all, so the guard went with it.
-	if (!hasSelection(s)) return;
-	const int b = selIndex(s);
-	bool changed = false;
-	const double step = 1.02;
-	switch (key) {
-	case VK_LEFT:  s.bands[b].freq = clampf((float)(s.bands[b].freq / step), (float)kFMin, (float)kFMax); changed = true; break;
-	case VK_RIGHT: s.bands[b].freq = clampf((float)(s.bands[b].freq * step), (float)kFMin, (float)kFMax); changed = true; break;
-	case VK_UP:    s.bands[b].gainDb = clampf(s.bands[b].gainDb + 0.5f, (float)-kDbRange, (float)kDbRange); changed = true; break;
-	case VK_DOWN:  s.bands[b].gainDb = clampf(s.bands[b].gainDb - 0.5f, (float)-kDbRange, (float)kDbRange); changed = true; break;
-	case VK_DELETE:
-		// Delete removes the point outright now that points are created by
-		// clicking rather than switched on and off.
-		if (hasSelection(s)) { pointErase(s, b); changed = true; }
-		break;
-	case VK_TAB: {
-		// Cycle the live points; this is the fastest way to build a curve.
-		const int np = livePoints(s);
-		if (np > 0) s.activeBand = (b + 1) % np;
-		refreshControls(a);
-		InvalidateRect(a.hwnd, nullptr, FALSE);
+static bool isDragging(const App &a);
+void popupHide(App &a, const char *why);
+
+static void showShortcuts(App &a) {
+	if (a.shortcuts.configuring || isDragging(a) || a.listenHold) return;
+	a.shortcuts.edit(a.hwnd,iniPath());
+	a.footKey.reset();
+	InvalidateRect(a.hwnd,nullptr,FALSE);
+}
+
+static void showEditNotice(App &a, const std::string &text) {
+	a.editNotice=text;
+	SetTimer(a.hwnd,kTimerEditNotice,1500,nullptr);
+	InvalidateRect(a.hwnd,nullptr,FALSE);
+}
+
+static void runAction(App &a, Action action, bool repeated) {
+	if (action == Action::Count || a.shortcuts.configuring || !IsWindowEnabled(a.hwnd) ||
+	    a.listenBand >= 0 || a.listenHold || isDragging(a)) return;
+	if (repeated && (action < Action::Left || action > Action::Down)) return;
+	if (action <= Action::SlotC) {
+		if (a.popupField != PopupNone) popupHide(a,"slot shortcut");
+		a.editNotice.clear();
+		switchSlot(a,int(action));
 		return;
 	}
-	default: break;
+	if (action == Action::Settings) { showShortcuts(a); return; }
+	if (minimalView(a)) return;
+	State &s = a.model.state();
+	if (action == Action::Undo) {
+		if (!a.edits.undo()) { showEditNotice(a,"Nothing to undo"); return; }
+		const auto &previous = a.edits.last;
+		if (previous.slot != a.activeSlot) {
+			a.slotSet.slots[a.activeSlot] = s;
+			a.activeSlot = previous.slot;
+		}
+		if (s.analysisOn != previous.state.analysisOn && a.btnSpectrum) InvalidateRect(a.btnSpectrum,nullptr,FALSE);
+		s = previous.state;
+		a.meterStructureRev = 0xFFFFFFFFu;
+	} else if (action == Action::Paste) {
+		if (!a.edits.copied) { showEditNotice(a,"No points copied"); return; }
+		if (!a.edits.paste(s)) {
+			showEditNotice(a,"Paste skipped   /   "+std::to_string(MAX_BANDS)+" points maximum");
+			return;
+		}
+	} else {
+		if (!hasSelection(s)) return;
+		const int b = selIndex(s);
+		Band &band = s.bands[b];
+		switch (action) {
+		case Action::Copy:
+			a.edits.copy(s);
+			showEditNotice(a,"Copied "+std::to_string(a.edits.copied)+(a.edits.copied==1 ? " point" : " points"));
+			return;
+		case Action::SelectAll: a.edits.selection = CurveEdits::bit(livePoints(s))-1; break;
+		case Action::Next:
+			a.edits.selection = 0;
+			s.activeBand = (b+1) % livePoints(s);
+			break;
+		case Action::DeletePoints: a.edits.erase(s); break;
+		case Action::Left: case Action::Right:
+			a.edits.selection = 0;
+			band.freq = clampf(float(band.freq * (action==Action::Left ? 1.0/1.02 : 1.02)),float(kFMin),float(kFMax));
+			s.activeBand = pointResort(s,b);
+			break;
+		case Action::Up: case Action::Down:
+			band.gainDb = clampf(band.gainDb + (action==Action::Up ? 0.5f : -0.5f),float(-kDbRange),float(kDbRange));
+			break;
+		default: return;
+		}
 	}
-	if (changed) {
-		commit(a);
-		refreshControls(a);
-		InvalidateRect(a.hwnd, nullptr, FALSE);
-	}
+	if (action == Action::Paste)
+		showEditNotice(a,"Pasted "+std::to_string(a.edits.copied)+(a.edits.copied==1 ? " point" : " points"));
+	if (action == Action::Undo) showEditNotice(a,"Undo   /   Slot "+std::string(1,char('A'+a.activeSlot)));
+	if (action == Action::Next || action == Action::SelectAll) a.edits.last.state.activeBand = s.activeBand;
+	else commit(a);
+	refreshControls(a);
+	// Gain and selection masks leave the active point geometry unchanged.
+	if (action != Action::Up && action != Action::Down && action != Action::SelectAll)
+		layoutChildren(a);
+	InvalidateRect(a.hwnd,nullptr,FALSE);
 }
 
 // ===========================================================================
@@ -7382,6 +7355,10 @@ bool paintedControlClick(App & a, POINT pt) {
 	}
 	RECT rc; GetClientRect(a.hwnd, &rc);
 	const Layout L = computeLayout(rc);
+	if (!minimalView(a) && insideRect(shortcutRect(L),pt)) {
+		showShortcuts(a);
+		return true;
+	}
 	const HeaderGeom hg = headerGeometry(L);
 	// The wordmark comes first: it is the leftmost thing in the header, and a click that
 	// lands on it must not reach the switch or the preset field beside it.
@@ -8349,7 +8326,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	switch (msg) {
 	case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP:
 	case WM_LBUTTONDBLCLK: case WM_RBUTTONDOWN: case WM_RBUTTONUP:
-	case WM_MOUSEWHEEL: case WM_KEYDOWN: case WM_COMMAND:
+	case WM_MOUSEWHEEL: case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_HOTKEY: case WM_COMMAND:
 	case WM_SIZE: case WM_SETFOCUS: case WM_KILLFOCUS:
 		a.cacheValid = false;
 		a.curveValid = false;
@@ -8376,7 +8353,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	// on the message itself.
 	switch (msg) {
 	case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_RBUTTONDOWN:
-	case WM_MOUSEWHEEL: case WM_KEYDOWN: case WM_COMMAND:
+	case WM_MOUSEWHEEL: case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_HOTKEY: case WM_COMMAND:
 	case WM_SIZE: case WM_SETFOCUS:
 		a.lastInputMs = GetTickCount64();
 		setTimerInterval(a, kTimerAnimMs);
@@ -8388,6 +8365,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	switch (msg) {
 	case WM_CREATE:
 		a.hwnd = hwnd;
+		a.shortcuts.start(hwnd,iniPath());
 		applyDarkTitleBar(hwnd);
 		createControls(a);
 		createPopup(a);    // last: it is owned by this window and never inside it
@@ -8492,6 +8470,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 
 	case WM_TIMER:
+		if (wp == kTimerEditNotice) {
+			KillTimer(hwnd,kTimerEditNotice);
+			a.editNotice.clear();
+			InvalidateRect(hwnd,nullptr,FALSE);
+			return 0;
+		}
 		// The window's clock. One entry point for the frame, one for the writer - the
 		// same two things a drag drives from its own mouse moves (see WM_MOUSEMOVE).
 		//
@@ -8523,6 +8507,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		return 0;
 
 	case WM_MOUSELEAVE:
+		if (a.hoverKeys) { a.hoverKeys=false; a.footKey.reset(); InvalidateRect(hwnd,nullptr,FALSE); }
 		if (a.hoverBand != -1 || a.hoverKnob != -1 || a.hoverMode != -1 || a.hoverBypass) {
 			a.hoverBand = -1; a.hoverKnob = -1; a.hoverMode = -1; a.hoverBypass = false;
 			InvalidateRect(hwnd, nullptr, FALSE);
@@ -8535,14 +8520,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		// paint, which is why it all happens in this one place.
 		const POINT ip{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
 		if (paintedControlClick(a, ip)) return 0;
-		SetCapture(hwnd);
+		a.edits.begin();
 		onLButtonDown(a, ip, (int)wp);
+		if (!isDragging(a)) a.edits.end();
 		return 0;
 	}
 
 	case WM_LBUTTONUP:
-		ReleaseCapture();
 		onLButtonUp(a);
+		a.edits.end();
+		if (GetCapture() == hwnd) ReleaseCapture();
 		return 0;
 
 	case WM_LBUTTONDBLCLK: {
@@ -8562,6 +8549,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		const POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
 		const int n = hitTestNode(a, L, pt);
 		if (n >= 0) {
+			a.edits.selection = 0;
 			a.model.state().activeBand = n;
 			commit(a);
 			refreshControls(a);
@@ -8583,6 +8571,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		return 0;
 	}
 
+	case WM_HOTKEY:
+		runAction(a,a.shortcuts.system(wp,lp),false);
+		return 0;
+
+	case WM_SYSKEYDOWN:
 	case WM_KEYDOWN:
 		// The keyboard goes to the list while it is up, and the list never takes focus
 		// (it holds the mouse instead), so the routing is exactly here: one place, for
@@ -8591,10 +8584,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 			SendMessageW(a.popup, WM_KEYDOWN, wp, lp);
 			return 0;
 		}
-		onKeyDown(a, wp);
-		return 0;
+		if (const Action action = a.shortcuts.local(UINT(wp)); action != Action::Count) {
+			runAction(a,action,(lp & (1L<<30)) != 0);
+			return 0;
+		}
+		break;
 
 	case WM_CAPTURECHANGED:
+		if ((HWND)lp != hwnd && isDragging(a)) {
+			onLButtonUp(a);
+			a.edits.end();
+		}
 		// The audition is a hold: losing the capture (another window grabs the mouse, the
 		// button drags into a popup) must end it, or the chain would stay soloed after the
 		// pointer is doing something else entirely.
@@ -8679,9 +8679,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		return 0;
 
 	case WM_DESTROY:
+		a.shortcuts.stop(hwnd);
 		// A closed window must not leave the chain soloed: write the playing config back
 		// before the surfaces it is built from go away.
 		stopListen(a);
+		KillTimer(hwnd, kTimerEditNotice);
 		KillTimer(hwnd, kTimerSettle);
 		KillTimer(hwnd, kTimerRepaint);
 		// Stop the capture thread before the window it would report to goes away,
@@ -8763,6 +8765,7 @@ void openWindow(const ezeq::SlotSet & initial) {
 		if (a.slotSet.activeSlot < 0 || a.slotSet.activeSlot >= kSlotCount) a.slotSet.activeSlot = 0;
 		a.activeSlot = a.slotSet.activeSlot;
 		a.model.state() = a.slotSet.slots[a.activeSlot];
+		a.edits.reset(a.model.state(), a.activeSlot);
 		a.srate = apoStatus().sampleRate.load(std::memory_order_relaxed);
 
 		// Loaded BEFORE the window exists, not after.
@@ -8850,6 +8853,15 @@ bool pumpMessages() {
 		//
 		// And while a list is up, the keyboard belongs to the list: wndProc forwards the
 		// keys to it, whereas the dialog manager would answer Enter with IDOK.
+		// A child button may have focus. Resolve assignments before dialog navigation
+		// can consume Tab/arrows. Modal editors and open lists keep their own keys.
+		if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
+		    app().popupField == PopupNone && app().hwnd &&
+		    (msg.hwnd == app().hwnd || IsChild(app().hwnd,msg.hwnd)) &&
+		    app().shortcuts.local(UINT(msg.wParam)) != Action::Count) {
+			SendMessageW(app().hwnd,msg.message,msg.wParam,msg.lParam);
+			continue;
+		}
 		const bool keyMsg = (msg.message >= WM_KEYFIRST && msg.message <= WM_KEYLAST) &&
 		                    app().popupField == PopupNone;
 		if (keyMsg && app().hwnd &&
@@ -8924,6 +8936,7 @@ void pushState(const ezeq::State & s) {
 	// a slot switch would write the OLD contents back over the pushed state, and
 	// the pushed curve would vanish the first time the user compared anything.
 	a.slotSet.slots[a.activeSlot] = a.model.state();
+	a.edits.reset(a.model.state(), a.activeSlot);
 	a.model.commit();
 	refreshControls(a);
 	InvalidateRect(a.hwnd, nullptr, FALSE);

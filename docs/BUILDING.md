@@ -32,7 +32,7 @@ Outputs:
 |---|---|
 | `build\EzEQ.exe` | Application |
 | `build\EzDynVST.dll` | VST2 dynamic-EQ plugin; must sit next to `EzEQ.exe` |
-| `build\ez_verify.exe` | DSP self-test (210 assertions) |
+| `build\ez_verify.exe` | DSP self-test (214 assertions) |
 | `build\ez_emit.exe` | Emits a config plus the curve the UI would draw |
 | `tools\dyn-eq\ezdyn_verify.exe` | M0/M1/M2 dynamic acceptance |
 | `tools\dyn-eq\ezdyn_render.exe` | Offline renderer for listening tests |
@@ -69,8 +69,10 @@ Required runtime files: `EzEQ.exe`, `EzDynVST.dll`, `README.txt`, `install.cmd`,
 
 | Command | What it proves |
 |---|---|
-| `build\ez_verify.exe` | Biquad response vs impulse response, slope matrix, audition mapping, 210 assertions |
+| `build\ez_verify.exe` | Biquad response vs impulse response, slope matrix, audition mapping, 214 assertions |
 | `tools\dyn-eq\ezdyn_verify.exe --fs 96000` | Dynamic detector/law, warm start, steady tone, 0.00 dB law error |
+| `build\ez_spectrum_test.exe` | Packet loss, decay and recovery without a physical device |
+| `tools\shortcuts_probe.ps1` | Run after a Release build in a desktop session. Exercises the editor with a mock writer. Optional `-GlobalInput` tests a registered F24 key with test-owned focus. |
 | `tools\verify_all.ps1` | End-to-end: EzEQ config → APO `Benchmark.exe` render → measured transfer function vs drawn curve |
 | `tools\run_transfer_test.ps1` | Lower-level single filter transfer test |
 | `tools\*_probe.ps1` | UI gestures: synthetic clicks/keys, read back `EzEQ.txt`/log |

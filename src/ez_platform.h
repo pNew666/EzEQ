@@ -16,6 +16,7 @@ namespace ezeq {
 
 //! Full path of the running executable.
 std::wstring exePath();
+std::wstring iniPath();
 
 //! Smallest window the layout supports, in WINDOW pixels (frame included).
 //!
