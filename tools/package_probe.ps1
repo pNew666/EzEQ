@@ -1,4 +1,4 @@
-# package_probe.ps1 - new-install probe: extract the release zip to an empty folder,
+﻿# package_probe.ps1 - new-install probe: extract the release zip to an empty folder,
 # load a dynamic state, check the VSTPlugin line points at the package's DLL, and
 # prove the package build is single-instance. Restores the APO config afterwards.
 #
@@ -12,6 +12,7 @@ param(
     [string] $BuildDir = ''
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'probe_session.ps1')
 if (-not $BuildDir) { $BuildDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'build' }
 if (-not $Zip) {
     $root = Split-Path -Parent $PSScriptRoot
@@ -31,32 +32,11 @@ function Check([string] $what, [bool] $ok, [string] $detail = '') {
     if (-not $ok) { $script:failed++ }
 }
 $script:failed = 0
-function Wait-Window($p, [int] $timeoutSec) {
-    $deadline = (Get-Date).AddSeconds($timeoutSec)
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Milliseconds 100
-        $p.Refresh()
-        if ($p.HasExited) { return $false }
-        if ($p.MainWindowHandle -ne [IntPtr]::Zero) { return $true }
-    }
-    return $false
-}
-function Close-Gracefully($p) {
-    if (-not $p) { return }
-    $p.Refresh()
-    if ($p.HasExited) { return }
-    [void]$p.CloseMainWindow()
-    if (-not $p.WaitForExit(5000)) { try { $p.Kill(); $p.WaitForExit(3000) } catch { } }
-}
-
-if (Get-Process -Name EzEQ -ErrorAction SilentlyContinue) { throw 'an EzEQ is already running; close it first' }
-$driver = 'C:\Program Files\EqualizerAPO\config\EzEQ.txt'
-$driverBackup = if (Test-Path $driver) { [IO.File]::ReadAllBytes($driver) } else { $null }
-$temp = Join-Path $env:TEMP ('ezeq-newinstall-' + [IO.Path]::GetFileNameWithoutExtension($zip) + '-' + (Get-Date -Format 'HHmmss'))
-$p1 = $null; $p2 = $null
+$session = New-EzEQProbeSession
+$temp = $session.Dir
 try {
     Log '=== new install from zip ==='
-    New-Item -ItemType Directory -Force -Path $temp | Out-Null
+    if (-not $session.Driver) { throw 'This probe needs Equalizer APO.' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $temp)
     $exe = Join-Path $temp 'EzEQ.exe'
@@ -72,24 +52,22 @@ try {
     # A dynamic state makes the first config write name the DLL; the path must be the
     # package's own copy, not the developer's build folder.
     & (Join-Path $build '..\tools\dyn-eq\emit_probe.exe') --write-state (Join-Path $temp 'EzEQ.state') -21 -12 --bands 1 --dyn 1 --freq 1000 --gain 0 | Out-Null
-    $p1 = Start-Process -FilePath $exe -PassThru
-    Check 'package exe opens a window' (Wait-Window $p1 15) ('pid ' + $p1.Id)
+    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath (Join-Path $temp 'EzEQ.state'))) { throw 'Cannot create test state' }
+    $p1 = Start-EzEQProbeInstance $session
+    Check 'package exe opens a window' ((Wait-EzEQWindow $p1 15) -ne [IntPtr]::Zero) ('pid ' + $p1.Id)
     Start-Sleep -Milliseconds 800
-    $cfg = Get-Content $driver -Raw
+    $cfg = Get-Content -LiteralPath $session.Driver -Encoding UTF8 -Raw
     Check 'VSTPlugin line points at the package DLL' ($cfg -match [regex]::Escape("VSTPlugin: Library $dll")) ''
     Check 'VSTPlugin line does not point at build\' (-not ($cfg -match [regex]::Escape("Library $build\EzDynVST.dll"))) ''
 
-    $p2 = Start-Process -FilePath $exe -PassThru
+    $p2 = Start-EzEQProbeInstance $session
     $secondExited = $p2.WaitForExit(3000)
     Check 'second package instance exits by itself' $secondExited ('pid ' + $p2.Id + ' exited=' + $p2.HasExited)
     $p1.Refresh()
     Check 'first package instance is still alive' (-not $p1.HasExited) ''
 }
 finally {
-    Close-Gracefully $p1; Close-Gracefully $p2
-    Start-Sleep -Milliseconds 300
-    if ($driverBackup) { [IO.File]::WriteAllBytes($driver, $driverBackup) }
-    if (Test-Path $temp) { Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue }
+    Close-EzEQProbeSession $session
 }
 Log ''
 if ($script:failed) { Log ("RESULT: FAIL ({0})" -f $script:failed); exit 1 }

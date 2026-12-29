@@ -19,6 +19,8 @@
 // The curve model (points, defaults, list edits) has no SDK dependency, so the
 // point-list operations the UI relies on can be tested directly here.
 #include "../ez_model.h"
+#include "../ez_edits.h"
+#include "../ez_value.h"
 // The emitter, for the Hold-to-Listen section: the audition is appended to the real file,
 // so the thing worth testing is the real emitter's output, not a copy of its grammar.
 #include "../ez_apo.h"
@@ -109,6 +111,91 @@ struct Case { const char * name; DesignSpec spec; };
 int main() {
 	const double SR = 48000.0;
 	const int N = 65536;
+
+	// History is shared by drag gestures, typed edits and slot switches.
+	{
+		CurveEdits edits;
+		State s;
+		stateDefault(s);
+		s.pointCount = 2;
+		edits.reset(s, 0);
+		check(!edits.undo() && !edits.redo(), "history: empty timeline");
+
+		edits.begin();
+		for (int i = 1; i <= 8; ++i) {
+			s.bands[0].gainDb = float(i) * 0.5f;
+			edits.observe(s, 0);
+		}
+		edits.end();
+		edits.observe(s, 2);
+		check(edits.undo() && edits.last.slot == 0 && edits.last.state.bands[0].gainDb == 4.f,
+		      "history: undo a slot change with identical curves");
+		check(edits.undo() && edits.last.state.bands[0].gainDb == 0.f && !edits.undo(),
+		      "history: one step for an entire drag");
+
+		s = edits.last.state;
+		edits.observe(s, 0); // commit() after undo
+		s.activeBand = 1;
+		++s.structureRev;
+		edits.observe(s, 0);
+		edits.copy(s);
+		check(edits.redo() && edits.last.state.bands[0].gainDb == 4.f && edits.copied == 1,
+		      "history: commit, focus, revisions and copy preserve the final drag value");
+		s = edits.last.state;
+		edits.observe(s, 0);
+		check(edits.redo() && edits.last.slot == 2 && !edits.redo(),
+		      "history: redo slot change and stop at newest edit");
+
+		check(edits.undo() && edits.undo(), "history: redo restores both undo steps");
+		s = edits.last.state;
+		s.outputGainDb = -2.f;
+		edits.observe(s, 0);
+		check(!edits.redo() && edits.undo() && edits.last.state.outputGainDb == 0.f,
+		      "history: a new edit discards the whole previous branch");
+		edits.reset(s, 0);
+		check(!edits.undo() && !edits.redo(), "history: reset clears both directions");
+
+		for (int i = 1; i <= 70; ++i) {
+			s.outputGainDb = -float(i) * 0.125f;
+			edits.observe(s, 0);
+		}
+		bool ordered = true;
+		for (int i = 69; i >= 6; --i)
+			if (!edits.undo() || edits.last.state.outputGainDb != -float(i) * 0.125f) ordered = false;
+		check(ordered && !edits.undo(), "history: undo retains exactly the last 64 edits");
+		ordered = true;
+		for (int i = 7; i <= 70; ++i)
+			if (!edits.redo() || edits.last.state.outputGainDb != -float(i) * 0.125f) ordered = false;
+		check(ordered && !edits.redo(), "history: redo replays all 64 edits in order");
+	}
+
+	// Inline editing must reject incomplete input without changing the band.
+	{
+		float value = 0;
+		check(parseKnobValue(0, L" 20 Hz ", value) && value == 20.f, "edit: minimum Hz");
+		check(parseKnobValue(0, L"20KHZ", value) && value == 20000.f, "edit: maximum kHz");
+		check(parseKnobValue(0, L"1,25 kHz", value) && value == 1250.f, "edit: decimal comma");
+		check(parseKnobValue(0, L".5k", value) && value == 500.f, "edit: short k");
+		check(parseKnobValue(0, L"1250.5", value) && value == 1250.5f, "edit: bare Hz");
+		check(parseKnobValue(1, L"-20dB", value) && value == -20.f, "edit: minimum dB");
+		check(parseKnobValue(1, L"+20 DB", value) && value == 20.f, "edit: maximum dB");
+		check(parseKnobValue(1, L"\u22123,5", value) && value == -3.5f, "edit: Unicode minus");
+		check(parseKnobValue(2, L"0.025", value) && value == 0.025f, "edit: minimum Q");
+		check(parseKnobValue(2, L"\t40\t", value) && value == 40.f, "edit: maximum Q");
+		auto rejects = [](int knob, const wchar_t *input) {
+			float original = 7.f;
+			return !parseKnobValue(knob, input, original) && original == 7.f;
+		};
+		check(rejects(0, L"19.99") && rejects(0, L"20.001 kHz"), "edit: Hz outside range");
+		check(rejects(1, L"-20.001") && rejects(1, L"20.01dB"), "edit: gain outside range");
+		check(rejects(2, L".0249") && rejects(2, L"40.001"), "edit: Q outside range");
+		check(rejects(0, L"1kH") && rejects(0, L"200 Hz!") && rejects(1, L"2d"), "edit: partial units");
+		check(rejects(0, L"20dB") && rejects(1, L"1k") && rejects(2, L"1Hz"), "edit: wrong units");
+		check(rejects(1, L"NaN") && rejects(1, L"inf") && rejects(1, L"1e-3"), "edit: non-decimal");
+		check(rejects(1, L"-") && rejects(1, L"+-2") && rejects(1, L"1,2.3"), "edit: malformed number");
+		check(rejects(1, L"") && rejects(1, L" .") && rejects(1, nullptr), "edit: empty input");
+		check(rejects(-1, L"1") && rejects(3, L"1"), "edit: invalid knob index");
+	}
 
 	std::vector<Case> cases;
 	{
@@ -1398,6 +1485,24 @@ int main() {
 		zero.outputGainDb = 0.0f;
 		check(apoEmitConfig(st, SR, opt) == apoEmitConfig(zero, SR, opt),
 		      "bypass: byte-identical to a chain whose output trim is 0 dB");
+	}
+
+	// The footer adds output trim to the actual curve peak. In contrast,
+	// the offline headroom helper returns only a non-negative cut.
+	{
+		State st{};
+		stateDefault(st);
+		st.pointCount=1;
+		st.bands[0].gainDb=-6.f;
+		st.bands[0].q=.025f;
+		DesignSpec spec{};
+		spec.gainDb=-6.;
+		spec.q=.025;
+		BiquadCascade cas{};
+		cas.design(&spec,1,spec.srate);
+		const double peak=apoPeakDb(cas,st,spec.srate,480,20.,20000.);
+		check(peak<0. && apoAutoHeadroomDb(st,spec.srate)==0.,
+		      "all-cut curve keeps a negative peak and needs no auto headroom");
 	}
 
 	std::printf("==========================================================================\n");

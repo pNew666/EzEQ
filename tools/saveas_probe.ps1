@@ -1,4 +1,4 @@
-# saveas_probe.ps1 - drive the Save As prompt and prove a preset lands under the typed name.
+﻿# saveas_probe.ps1 - drive the Save As prompt and prove a preset lands under the typed name.
 #
 # Save As used to take its name from the panel's name field and, on a collision,
 # silently append 2, 3, 4 ... Clicking it on the factory "Flat" produced
@@ -28,16 +28,15 @@ param(
     [string] $Exe = '',
     [string] $Name = 'Probe Curve',
     [string] $OutDir = '',
-    [switch] $KeepPresets
+    [switch] $KeepPresets  # Accepted for compatibility. Original files are always preserved.
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'probe_session.ps1')
 
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 if (-not $Exe) { $Exe = Join-Path $root 'build\EzEQ.exe' }
 if (-not (Test-Path -LiteralPath $Exe)) { throw "not found: $Exe" }
-$exeDir = Split-Path -Parent $Exe
-$presetDir = Join-Path $exeDir 'presets'
 
 Add-Type -AssemblyName System.Drawing
 
@@ -60,22 +59,7 @@ public static class EzEQDlg {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
     public delegate bool EnumProc(IntPtr h, IntPtr l);
-    // Find a top-level window by class name.
-    //
-    // FindWindowW(lpClassName, lpWindowName) treats a non-NULL lpWindowName as a
-    // filter: passing an empty string asks for windows whose TITLE is empty and
-    // therefore never matches a titled dialog. Enumerating and comparing the
-    // class name directly has no such ambiguity, and it also reports what it did
-    // find, which FindWindow cannot.
-    public static IntPtr ByClass(string cls){
-        IntPtr found = IntPtr.Zero;
-        EnumWindows((h,l)=>{ if (ClassOf(h) == cls) { found = h; return false; } return true; }, IntPtr.Zero);
-        return found; }
     public static string ClassOf(IntPtr h){ var c=new StringBuilder(128); GetClassNameW(h,c,128); return c.ToString(); }
-    public static List<string> TopLevel(){
-        var o=new List<string>();
-        EnumWindows((h,l)=>{ o.Add(h.ToString()+"  ["+ClassOf(h)+"]  \""+Text(h)+"\""); return true; }, IntPtr.Zero);
-        return o; }
     public static List<string> Dump(IntPtr parent){
         var o=new List<string>();
         EnumChildWindows(parent, (h,l)=>{ var c=new StringBuilder(64); var t=new StringBuilder(160);
@@ -123,136 +107,108 @@ public static class EzEQDlg {
 
 [EzEQDlg]::SetProcessDPIAware() | Out-Null
 
-# Start from no user presets so the result is unambiguous.
-New-Item -ItemType Directory -Force -Path $presetDir | Out-Null
-if (-not $KeepPresets) {
-    Get-ChildItem $presetDir -Filter '*.fzeq' -ErrorAction SilentlyContinue | Remove-Item -Force
+$session = New-EzEQProbeSession
+try {
+    Copy-Item -LiteralPath $Exe -Destination (Join-Path $session.Dir 'EzEQ.exe')
+    $presetDir = Join-Path $session.Dir 'presets'
+    $proc = Start-EzEQProbeInstance $session
+    $hwnd = Wait-EzEQWindow $proc 15
+    if ($hwnd -eq [IntPtr]::Zero) { throw 'No editor window' }
+    [EzEQDlg]::SetWindowPos($hwnd, [IntPtr]::Zero, 40, 40, 940, 640, 0x0014) | Out-Null
+    Start-Sleep -Milliseconds 900
+
+    Write-Host ""
+    Write-Host "  child controls:"
+    [EzEQDlg]::Dump($hwnd) | ForEach-Object { "    $_" }
+
+    $sa = [EzEQDlg]::FindWindowExW($hwnd, [IntPtr]::Zero, "BUTTON", "Save As")
+    if ($sa -eq [IntPtr]::Zero) { throw 'could not find the Save As button' }
+
+    # PostMessage, not SendMessage.
+    #
+    # SendMessage from another process blocks this thread inside the target's window
+    # procedure, and the two threads' input queues end up attached. Creating a window
+    # in that state fails with ERROR_INVALID_WINDOW_HANDLE (1400) - which is exactly
+    # what happened here, and it is a property of the test rather than of the
+    # program: a real mouse click arrives through the input queue and the button
+    # posts WM_COMMAND normally.
+    #
+    # Posting is asynchronous, so the click is delivered the same way a real one is.
+    [EzEQDlg]::PostMessageW($sa, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null   # BM_CLICK
+    $dlg = Wait-EzEQWindow $proc 8 'EzEQ_NamePrompt'
+    if ($dlg -eq [IntPtr]::Zero) { throw 'Save As prompt did not open' }
+
+    $ed = [EzEQDlg]::FindWindowExW($dlg, [IntPtr]::Zero, "EDIT", $null)
+    Write-Host "  prefilled name : '$([EzEQDlg]::TextX($ed))'"
+
+    # Type the name one character at a time via WM_CHAR, which is what a keyboard
+    # would deliver. SetWindowTextW would skip the EN_CHANGE path entirely and prove
+    # less about the real flow.
+    foreach ($ch in $Name.ToCharArray()) {
+        [EzEQDlg]::PostMessageW($ed, 0x0102, [IntPtr][int]$ch, [IntPtr]1) | Out-Null
+    }
+    Start-Sleep -Milliseconds 500
+    Write-Host "  after typing   : '$([EzEQDlg]::TextX($ed))'"
+
+    # Picture of the dialog as the user sees it, taken while it is still open and
+    # still holding the typed name.
+    if (-not $OutDir) { $OutDir = Join-Path $root 'out\ui\current' }
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    $shotPath = Join-Path $OutDir 'saveas.png'
+    $shotOk = [EzEQDlg]::Shot($dlg, $shotPath)
+    if ($shotOk -and (Test-Path -LiteralPath $shotPath)) {
+        $sz = (Get-Item -LiteralPath $shotPath).Length
+        Write-Host "  dialog capture : $shotPath  ($sz B)"
+    } else {
+        Write-Host "  dialog capture : FAILED"
+    }
+
+    # Save and Cancel are PAINTED buttons now, not controls.
+    #
+    # They used to be real BUTTON children and this probe posted BM_CLICK /
+    # WM_COMMAND IDOK to them. Neither exists any more: the dialog draws its own
+    # buttons so that nothing can be clipped by a frame whose size was guessed, and
+    # so that they match the dark theme instead of appearing as system widgets. A
+    # painted button has no handle and no command - it is hit-tested straight from
+    # WM_LBUTTONDOWN/WM_LBUTTONUP - so the probe has to send what a mouse sends,
+    # which is also the path the user actually takes.
+    #
+    # The geometry is read back from ez_ui.cpp rather than hardcoded. If the layout
+    # moves and this probe is not updated, it fails loudly at the regex instead of
+    # clicking a patch of empty background and reporting a phantom bug in the app.
+    $uiSrc = Join-Path $PSScriptRoot '..\src\ez_ui.cpp'
+    $uiTxt = [IO.File]::ReadAllText($uiSrc)
+    function Const([string]$name) {
+        $m = [regex]::Match($uiTxt, ('const int\s+' + $name + '\s*=\s*(\d+)'))
+        if (-not $m.Success) { throw "saveas_probe: could not read $name out of ez_ui.cpp" }
+        return [int]$m.Groups[1].Value
+    }
+    $cw  = Const 'kPromptClientW'; $chh = Const 'kPromptClientH'
+    $pad = Const 'kPromptPad';     $bw  = Const 'kPromptBtnW'
+    $bh  = Const 'kPromptBtnH';    $bg  = Const 'kPromptBtnGap'
+    $saveRight = $cw - $pad - $bw - $bg
+    $saveCx = $saveRight - [int]($bw / 2)
+    $saveCy = ($chh - $pad - $bh) + [int]($bh / 2)
+    $lp = [IntPtr](($saveCy -shl 16) -bor $saveCx)
+    Write-Host "  Save button    : client ($saveCx,$saveCy)  [read back from ez_ui.cpp]"
+
+    [EzEQDlg]::PostMessageW($dlg, 0x0201, [IntPtr]1, $lp) | Out-Null   # WM_LBUTTONDOWN
+    Start-Sleep -Milliseconds 250
+    [EzEQDlg]::PostMessageW($dlg, 0x0202, [IntPtr]0, $lp) | Out-Null   # WM_LBUTTONUP
+    Start-Sleep -Milliseconds 1200
+    Write-Host "  prompt closed  : $(-not [EzEQDlg]::IsWindow($dlg))"
+
+    Start-Sleep -Milliseconds 500
+    $after = @(Get-ChildItem $presetDir -Filter '*.fzeq' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    Write-Host ""
+    Write-Host "  presets after  : $($after.Count)  $($after -join ', ')"
+
+    $want = $Name + '.fzeq'
+    Write-Host "  expected file  : $want"
+    Write-Host "  created        : $($after -contains $want)"
+    if ($after.Count -ne 1 -or $after[0] -cne $want) { throw 'Save As did not create the requested file' }
+    Write-Host '  RESULT: PASS - Save As used the typed name'
 }
-$before = @(Get-ChildItem $presetDir -Filter '*.fzeq' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-Write-Host "  presets before : $($before.Count)  $($before -join ', ')"
-
-$proc = Start-Process -FilePath $Exe -PassThru
-$hwnd = [IntPtr]::Zero
-$deadline = (Get-Date).AddSeconds(15)
-while ((Get-Date) -lt $deadline) {
-    Start-Sleep -Milliseconds 200
-    if ($proc.HasExited) { throw "exited early: $($proc.ExitCode)" }
-    $proc.Refresh()
-    if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { $hwnd = $proc.MainWindowHandle; break }
+finally {
+    Close-EzEQProbeSession $session
 }
-if ($hwnd -eq [IntPtr]::Zero) { throw 'no window' }
-[EzEQDlg]::SetWindowPos($hwnd, [IntPtr]::Zero, 40, 40, 940, 640, 0x0014) | Out-Null
-Start-Sleep -Milliseconds 900
-
-Write-Host ""
-Write-Host "  child controls:"
-[EzEQDlg]::Dump($hwnd) | ForEach-Object { "    $_" }
-
-$sa = [EzEQDlg]::FindWindowExW($hwnd, [IntPtr]::Zero, "BUTTON", "Save As")
-if ($sa -eq [IntPtr]::Zero) { $proc.Kill(); throw 'could not find the Save As button' }
-
-# PostMessage, not SendMessage.
-#
-# SendMessage from another process blocks this thread inside the target's window
-# procedure, and the two threads' input queues end up attached. Creating a window
-# in that state fails with ERROR_INVALID_WINDOW_HANDLE (1400) - which is exactly
-# what happened here, and it is a property of the test rather than of the
-# program: a real mouse click arrives through the input queue and the button
-# posts WM_COMMAND normally.
-#
-# Posting is asynchronous, so the click is delivered the same way a real one is.
-[EzEQDlg]::PostMessageW($sa, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null   # BM_CLICK
-Start-Sleep -Milliseconds 1500
-
-$dlg = [EzEQDlg]::ByClass("EzEQ_NamePrompt")
-Write-Host ""
-Write-Host "  prompt window  : $dlg  $(if ($dlg -ne [IntPtr]::Zero) { '-> appeared' } else { '-> DID NOT APPEAR' })"
-if ($dlg -eq [IntPtr]::Zero) {
-    Write-Host "  top-level windows seen:"
-    [EzEQDlg]::TopLevel() | Where-Object { $_ -match 'EzEQ|Save preset' } | ForEach-Object { "    $_" }
-    $proc.CloseMainWindow() | Out-Null
-    if (-not $proc.WaitForExit(4000)) { $proc.Kill() }
-    Write-Host '  RESULT: FAIL'
-    exit 1
-}
-
-$ed = [EzEQDlg]::FindWindowExW($dlg, [IntPtr]::Zero, "EDIT", $null)
-Write-Host "  prefilled name : '$([EzEQDlg]::TextX($ed))'"
-
-# Type the name one character at a time via WM_CHAR, which is what a keyboard
-# would deliver. SetWindowTextW would skip the EN_CHANGE path entirely and prove
-# less about the real flow.
-foreach ($ch in $Name.ToCharArray()) {
-    [EzEQDlg]::PostMessageW($ed, 0x0102, [IntPtr][int]$ch, [IntPtr]1) | Out-Null
-}
-Start-Sleep -Milliseconds 500
-Write-Host "  after typing   : '$([EzEQDlg]::TextX($ed))'"
-
-# Picture of the dialog as the user sees it, taken while it is still open and
-# still holding the typed name.
-if (-not $OutDir) { $OutDir = Join-Path $root 'out' }
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
-$shotPath = Join-Path $OutDir ("saveas-{0}.png" -f $stamp)
-$shotOk = [EzEQDlg]::Shot($dlg, $shotPath)
-if ($shotOk -and (Test-Path -LiteralPath $shotPath)) {
-    $sz = (Get-Item -LiteralPath $shotPath).Length
-    Write-Host "  dialog capture : $shotPath  ($sz B)"
-} else {
-    Write-Host "  dialog capture : FAILED"
-}
-
-# Save and Cancel are PAINTED buttons now, not controls.
-#
-# They used to be real BUTTON children and this probe posted BM_CLICK /
-# WM_COMMAND IDOK to them. Neither exists any more: the dialog draws its own
-# buttons so that nothing can be clipped by a frame whose size was guessed, and
-# so that they match the dark theme instead of appearing as system widgets. A
-# painted button has no handle and no command - it is hit-tested straight from
-# WM_LBUTTONDOWN/WM_LBUTTONUP - so the probe has to send what a mouse sends,
-# which is also the path the user actually takes.
-#
-# The geometry is read back from ez_ui.cpp rather than hardcoded. If the layout
-# moves and this probe is not updated, it fails loudly at the regex instead of
-# clicking a patch of empty background and reporting a phantom bug in the app.
-$uiSrc = Join-Path $PSScriptRoot '..\src\ez_ui.cpp'
-$uiTxt = [IO.File]::ReadAllText($uiSrc)
-function Const([string]$name) {
-    $m = [regex]::Match($uiTxt, ('const int\s+' + $name + '\s*=\s*(\d+)'))
-    if (-not $m.Success) { throw "saveas_probe: could not read $name out of ez_ui.cpp" }
-    return [int]$m.Groups[1].Value
-}
-$cw  = Const 'kPromptClientW'; $chh = Const 'kPromptClientH'
-$pad = Const 'kPromptPad';     $bw  = Const 'kPromptBtnW'
-$bh  = Const 'kPromptBtnH';    $bg  = Const 'kPromptBtnGap'
-$saveRight = $cw - $pad - $bw - $bg
-$saveCx = $saveRight - [int]($bw / 2)
-$saveCy = ($chh - $pad - $bh) + [int]($bh / 2)
-$lp = [IntPtr](($saveCy -shl 16) -bor $saveCx)
-Write-Host "  Save button    : client ($saveCx,$saveCy)  [read back from ez_ui.cpp]"
-
-[EzEQDlg]::PostMessageW($dlg, 0x0201, [IntPtr]1, $lp) | Out-Null   # WM_LBUTTONDOWN
-Start-Sleep -Milliseconds 250
-[EzEQDlg]::PostMessageW($dlg, 0x0202, [IntPtr]0, $lp) | Out-Null   # WM_LBUTTONUP
-Start-Sleep -Milliseconds 1200
-Write-Host "  prompt closed  : $(-not [EzEQDlg]::IsWindow($dlg))"
-
-Start-Sleep -Milliseconds 500
-$after = @(Get-ChildItem $presetDir -Filter '*.fzeq' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-Write-Host ""
-Write-Host "  presets after  : $($after.Count)  $($after -join ', ')"
-
-$want = $Name + '.fzeq'
-Write-Host "  expected file  : $want"
-Write-Host "  created        : $($after -contains $want)"
-
-$proc.CloseMainWindow() | Out-Null
-if (-not $proc.WaitForExit(4000)) { $proc.Kill() }
-
-Write-Host ""
-if ($after -contains $want) {
-    Write-Host "  RESULT: PASS - Save As used the typed name"
-    exit 0
-}
-Write-Host '  RESULT: FAIL'
-exit 1

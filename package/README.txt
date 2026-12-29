@@ -4,7 +4,7 @@ EzEQ
 A real-time, draggable equaliser curve, as a friendlier front end for
 Equalizer APO.
 
-This is version 0.3.0. The version is printed in the window, under the EzEQ name
+This is version 0.3.1. The version is printed in the window, under the EzEQ name
 in the top left, and it is also in the executable's own properties (right-click
 EzEQ.exe, Properties, Details), so you can tell which build is actually running -
 including after an upgrade that was supposed to overwrite the old one.
@@ -12,12 +12,45 @@ including after an upgrade that was supposed to overwrite the old one.
 License: GNU GPL v3 or later. The full text is in LICENSE.txt. The corresponding
 source code is https://github.com/pNew666/EzEQ. Copyright (C) 2026 pNew666.
 
-Upgrading from 0.2.9? Exit EzEQ and extract the entire ZIP over the
+Upgrading from 0.3.0? Exit EzEQ and extract the entire ZIP over the
 existing folder. Keep your EzEQ.state, EzEQ.ini and presets. If the DLL
 is locked, reboot and finish copying before launching EzEQ again.
 
-New in 0.3.0
-    * Open Shortcuts at bottom right or press F1. Rebind or reset keys.
+New in 0.3.1
+    * Press F1 or click Settings. The Theme page previews Classic Amber
+      (default), Arctic Tide and Orchid Dusk. Choose a palette, use the
+      UI SCALE dropdown and click Save. Ctrl+Tab switches pages. Cancel
+      discards changes on both pages.
+      Six sizes are available from 85% to 200%. The default is 100%. If
+      controls would be clipped, they shrink to fit. Enlarge the window to
+      restore your preferred scale. Settings are stored in EzEQ.ini.
+    * The Theme cards preview the spectrum and EQ curve together. The
+      brighter edge follows the live spectrum. A fainter line marks held
+      peaks. Theme changes leave the sound and analysis settings alone.
+    * Factory presets are read-only. Save opens Save As and suggests a
+      copy name. All Factory names are reserved, including case variants.
+    * Early static .fzeq presets load again. Opening a preset leaves the
+      file untouched. Save updates it to the current format. Use Save As
+      with a new name to keep a copy for older versions.
+    * The peak warning now includes Output. Lowering Output to offset a
+      boost clears the warning. This is an estimate from the static EQ
+      curve, independent of the level of the audio being played.
+    * Click the number below FREQ, GAIN or Q. Try 1250, 1.25k or 1.25 kHz
+      for frequency, -2.25 dB for gain, and 1.4 for Q. A decimal comma works
+      too. Bare frequencies use Hz. The ranges are 20 to 20000 Hz, -20 to
+      +20 dB and Q 0.025 to 40.
+    * Enter applies an edit. Tab and Shift+Tab apply and change fields.
+      Esc cancels. Leaving a field applies valid text and discards invalid
+      text. Each change can be undone with Ctrl+Z after leaving the field.
+    * The dials float over the lower graph and follow the selected point.
+      Close the panel or use Immersive to see the full graph. The axes stay
+      fixed. The gain arc starts at 0 dB.
+    * Ctrl+Y redoes a change after Ctrl+Z. Editing the curve again clears
+      the remaining redo steps. If Ctrl+Y already has a custom binding,
+      that binding is kept. Assign a key to Redo in Settings > Shortcuts.
+
+Keyboard shortcuts introduced in 0.3.0
+    * Open Settings > Shortcuts to rebind or reset keys.
       Ctrl+Alt+1/2/3 switch slots A/B/C even when minimised. Disable GLOBAL
       for local use or change the binding if another app owns the key.
     * Shift-click points to select a group, Ctrl+A to select all. Ctrl+C
@@ -270,7 +303,8 @@ USING IT
     Scroll wheel on a point   change its Q (how wide the bell is)
     Ctrl + wheel on a point   change its slope (how steep the edge is)
     Scroll wheel on a knob    change that knob, and only that knob
-    Drag a knob / arrow keys  same thing, for FREQ, GAIN and Q
+    Drag a knob               adjust FREQ, GAIN or Q
+    Click a knob value        type a number directly
     Hold Shift                make any of the above move 5x slower
     Double-click a point      delete it
     Drag the OUTPUT slider    overall output level, +/- 24 dB
@@ -358,42 +392,32 @@ were added in this version, which is also why the window will not go narrower
 than 780 px: below that the A/B/C tabs would be narrower than the letters in
 them.
 
-Above the graph, the preset dropdown is followed by three icon buttons:
+The four buttons after the preset dropdown have these functions.
 
-    [ floppy ]    save - overwrite the loaded preset
-    [ floppy+-> ] save as - write a new preset under a name you type
-    [ bin ]       delete - remove the loaded preset
+    [ floppy ]    Save updates the selected custom file.
+    [ floppy+-> ] Save As asks for a name.
+    [ bin ]       Delete asks before removing the selected custom file.
+    [ bars ]      Show or hide the spectrum analyser.
 
-They were words until this version, and the three words cost about 220 px of
-the bar. The icons say the same thing in 34 px each, and the freed width went
-to the preset dropdown - the one string up there you actually have to read in
-full. The buttons keep their captions internally, so screen readers still
-announce "Save", "Save As" and "Delete"; only the painting is an icon.
+Pick a Factory curve to use it as a starting point. Edit it and click
+Save to name your own copy. The original stays available under Factory.
+If an older file shares a Factory name, select it under Saved to load it,
+save a copy under another name or delete that old file.
 
-A preset is one plain file, so you can copy them between machines or back them
-up by hand.
+Saved presets are .fzeq files in the presets folder next to EzEQ.exe.
+You can copy them between machines. After upgrading, select your preset
+under Saved once to enable direct Save and Delete. EzEQ remembers each
+slot's file in EzEQ.ini. Save As asks before replacing an existing file.
 
-The preset list is split into two groups, marked by a dimmed line of dashes:
+Delete and Replace default to Cancel. Press Tab to change the selection
+or Esc to cancel. Confirming Delete permanently removes the file and
+keeps the current sound. Slots using the deleted file show <current>.
+Ctrl+Z and Ctrl+Y cannot restore files. If saving or deleting fails, a
+message appears at the bottom of the window and your selection stays.
 
-    -------- factory --------   the built-in curves
-    -------- saved --------     the ones you saved yourself
-
-They are dividers, not entries. They are drawn a step darker than a real preset
-so you can tell them apart at a glance, they carry more dashes than a preset
-name ever would, and picking one steps over it to the next real preset instead
-of leaving the box reading "-------- saved --------".
-
-One thing this does not fix: if you keep more presets than fit on screen - about
-18 at a normal window size - the list scrolls, and the scrollbar Windows draws
-there is the one light grey element in an otherwise dark window. It is a system
-control inside a system control; drawing our own would mean giving up the list
-and reimplementing it, which is not worth it for a list that only gets that long
-if you save dozens of curves.
-
-Everything in the window is now drawn in the same two colours - near-black
-fills and the amber that the curve uses. Nothing is left in the system's light
-grey, so the window reads as one piece of software rather than as a dark frame
-with light controls dropped into it.
+Choose a palette in Settings > Theme. The curve, controls, background and
+spectrum follow the selected theme. Live and warning indicators keep their
+usual green and red colours.
 
 
 A / B / C SLOTS
@@ -479,6 +503,8 @@ FILES
 -----
 
     EzEQ.exe                the application
+    EzDynVST.dll            dynamic EQ plugin, keep beside EzEQ.exe
+    LICENSE.txt             GNU GPL v3 license text
     install.cmd             one-time integration
     uninstall.cmd           clean removal
     tools\ezeq_setup.ps1    what install.cmd actually runs

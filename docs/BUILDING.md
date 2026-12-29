@@ -32,7 +32,7 @@ Outputs:
 |---|---|
 | `build\EzEQ.exe` | Application |
 | `build\EzDynVST.dll` | VST2 dynamic-EQ plugin; must sit next to `EzEQ.exe` |
-| `build\ez_verify.exe` | DSP self-test (214 assertions) |
+| `build\ez_verify.exe` | DSP and editor self-test (244 assertions) |
 | `build\ez_emit.exe` | Emits a config plus the curve the UI would draw |
 | `tools\dyn-eq\ezdyn_verify.exe` | M0/M1/M2 dynamic acceptance |
 | `tools\dyn-eq\ezdyn_render.exe` | Offline renderer for listening tests |
@@ -62,25 +62,28 @@ no user data, required runtime files, exe version equals `src\ez_version.h`, ove
 upgrade from the previous release), and writes `dist\EzEQ-<version>-win64.zip`. The version
 is read from `src\ez_version.h`; there is no second version parameter.
 
-Required runtime files: `EzEQ.exe`, `EzDynVST.dll`, `README.txt`, `install.cmd`,
+Required runtime files include `EzEQ.exe`, `EzDynVST.dll`, `README.txt`, `LICENSE.txt`, `install.cmd`,
 `uninstall.cmd`, `tools\ezeq_setup.ps1`. A missing file refuses the package.
 
 ## Tests
 
 | Command | What it proves |
 |---|---|
-| `build\ez_verify.exe` | Biquad response vs impulse response, slope matrix, audition mapping, 214 assertions |
+| `build\ez_verify.exe` | Biquad response vs impulse response, slope matrix, audition mapping, 244 assertions |
 | `tools\dyn-eq\ezdyn_verify.exe --fs 96000` | Dynamic detector/law, warm start, steady tone, 0.00 dB law error |
 | `build\ez_spectrum_test.exe` | Packet loss, decay and recovery without a physical device |
-| `tools\shortcuts_probe.ps1` | Run after a Release build in a desktop session. Exercises the editor with a mock writer. Optional `-GlobalInput` tests a registered F24 key with test-owned focus. |
+| `tools\shortcuts_probe.ps1` | Run after a Release build in a desktop session. Exercises scaling, spectrum redraws, direct entry, undo/redo, legacy presets and file operations with a mock APO writer and isolated fixtures. Optional `-GlobalInput` tests a registered F24 key with test-owned focus. |
 | `tools\verify_all.ps1` | End-to-end: EzEQ config → APO `Benchmark.exe` render → measured transfer function vs drawn curve |
 | `tools\run_transfer_test.ps1` | Lower-level single filter transfer test |
 | `tools\*_probe.ps1` | UI gestures: synthetic clicks/keys, read back `EzEQ.txt`/log |
+| `tools\saveas_probe.ps1` | Checks the actual Save As window and writes one test preset in a new temporary directory |
 | `tools\single_instance_probe.ps1` | Second instance exits, `--multi` allows two |
 | `tools\package_probe.ps1` | New-install extraction, package DLL path, single instance |
 
-The UI probes start the real executable and may move windows; run them on an interactive
-desktop, not a headless session. They back up and restore user state where relevant.
+Run UI probes in a desktop session. The Save As, single-instance and package
+probes use separate temporary directories, briefly write the existing APO chain
+and restore it on exit. Close EzEQ before starting these tests. Use
+`tools/shortcuts_probe.ps1` for offline editor checks without APO writes.
 
 ## Troubleshooting
 

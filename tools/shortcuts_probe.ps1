@@ -6,7 +6,8 @@ Push-Location (Split-Path $PSScriptRoot -Parent)
 try {
     $vc = & "$PSScriptRoot\find-vcvars.ps1"
     if (!$vc) { throw 'MSVC tools not found' }
-    $out = New-Item -Force -ItemType Directory out\keys030
+    $target = 'out\ui\current'
+    $out = New-Item -Force -ItemType Directory $target
     $objects = foreach ($name in 'ez_keys','ez_platform','ez_state','ez_presets','ez_log','ez_spectrum') {
         $obj = Get-Item "build\EzEQ\$name.obj"
         if ($obj.LastWriteTimeUtc -lt (Get-Item "src\$name.cpp").LastWriteTimeUtc) {
@@ -16,7 +17,7 @@ try {
     }
     $libs = 'gdiplus.lib ole32.lib advapi32.lib user32.lib gdi32.lib comdlg32.lib dwmapi.lib'
     $flags = '/nologo /std:c++17 /EHsc /O2 /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS /Isrc'
-    cmd.exe /d /c "call ""$vc"" >nul && cl $flags /Fo:out\keys030\ /Fe:out\keys030\probe.exe src\test\ez_keys_test.cpp $objects $libs"
+    cmd.exe /d /c "call ""$vc"" >nul && cl $flags /Fo:$target\ /Fe:$target\probe.exe src\test\ez_keys_test.cpp $objects $libs"
     if ($LASTEXITCODE) { throw 'Probe build failed' }
     $opts = @{
         FilePath = Join-Path $out.FullName 'probe.exe'

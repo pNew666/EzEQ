@@ -46,6 +46,7 @@
 #include "ez_audition.h"
 
 #include <cstdio>
+#include <limits>
 #include <string>
 
 // The core (ez_biquad.h, ez_model.h) lives in namespace ezeq; this stays in the
@@ -138,7 +139,9 @@ inline void appendSection(std::string & out, const Biquad & s, int n) {
 //! for a second design.
 inline double apoPeakDb(const BiquadCascade & cas, const State & st, double srate,
                         int probes, double fLo, double fHi) {
-    double worst = 0.0;
+    // An all-cut response can peak below zero. Preserve that attenuation
+    // when the editor adds positive output trim to estimate the net peak.
+    double worst = -std::numeric_limits<double>::infinity();
     auto evalAt = [&](double f) {
         const double w = 2.0 * 3.14159265358979323846 * f / srate;
         if (w <= 0.0 || w >= 3.14159265358979323846) return;
@@ -149,7 +152,7 @@ inline double apoPeakDb(const BiquadCascade & cas, const State & st, double srat
         evalAt(fLo * std::pow(fHi / fLo, (double)i / (double)probes));
     for (int b = 0; b < st.pointCount && b < MAX_BANDS; ++b)
         if (st.bands[b].enabled) evalAt(st.bands[b].freq);
-    return worst;
+    return worst == -std::numeric_limits<double>::infinity() ? 0.0 : worst;
 }
 
 //! Convenience wrapper for callers that only have the state (the emitter, the
@@ -184,7 +187,8 @@ inline double apoAutoHeadroomDb(const State & st, double srate) {
     BiquadCascade cas;
     cas.reset();
     cas.design(specs, count, srate);
-    return apoPeakDb(cas, st, srate, probes, fLo, fHi);
+    const double peak = apoPeakDb(cas, st, srate, probes, fLo, fHi);
+    return peak > 0.0 ? peak : 0.0;
 }
 
 // ---------------------------------------------------------------------------

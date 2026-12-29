@@ -142,7 +142,7 @@ struct SlotSet {
 #pragma pack(pop)
 
 // ---------------------------------------------------------------------------
-// The previous on-disk layout, kept ONLY so an existing EzEQ.state can be read.
+// The previous on-disk layout, used by early EzEQ.state files and .fzeq presets.
 //
 // 0.2.x wrote a SlotSet of States whose Band was 24 bytes (no dynamic fields). The
 // numbers are unchanged; the band simply grew. Reinterpreting old bytes as the new

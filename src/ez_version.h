@@ -15,9 +15,9 @@
 
 #define EZEQ_VERSION_MAJOR 0
 #define EZEQ_VERSION_MINOR 3
-#define EZEQ_VERSION_PATCH 0
+#define EZEQ_VERSION_PATCH 1
 #define EZEQ_VERSION_BUILD 0
 
 //! Keep in step with the four numbers above - rc's preprocessor cannot build a
 //! string out of them, so this is the one line that has to be edited by hand.
-#define EZEQ_VERSION_STR "0.3.0"
+#define EZEQ_VERSION_STR "0.3.1"

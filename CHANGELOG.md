@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.1 — 2026-12-29
+
+### 中文
+
+- **三套主题和六档缩放**　按 F1 打开 Settings，在 Theme 页预览经典琥珀、冰青和暮紫。UI SCALE 提供 85% 到 200% 六档大小。实时频谱、峰值线和曲线跟随主题换色，窗口较小时控件自动缩小。
+- **旋钮下直接输入**　单击 FREQ、GAIN 或 Q 下方的读数，输入 `1.25k`、`-2.5 dB` 或 `1.4`。Enter 确认，Tab 切换，Esc 取消。调节面板浮在图表下部，沉浸模式可查看完整曲线。Ctrl+Y 可重做。
+- **更安全的预设操作**　修复部分旧版静态预设能看到却无法载入、自定义预设无法删除的问题。Factory 只读，按 Save 会打开 Save As，填写副本名后保存。删除或替换自定义文件前显示文件名，默认取消。删除后保留当前声音。
+- **峰值提示**　页脚按静态 EQ 曲线和 Output 的合计增益提示削波风险。
+
+**覆盖升级**　退出 EzEQ，将 `EzEQ-0.3.1-win64.zip` 完整解压到原目录并覆盖同名文件，无需卸载。原有配置、A/B/C 槽位和预设保留。升级后如需直接保存或删除，请先从 Saved 重新选中对应文件。载入旧预设不会改写原文件。想保留旧格式，请用 Save As 另存新名称。
+
+### English
+
+- **Three themes and six UI sizes**　Press F1 and open Settings → Theme to preview Classic Amber, Arctic Tide and Orchid Dusk. The spectrum, peak trace and EQ curve follow the palette. Choose a size from 85% to 200%. Controls shrink to fit smaller windows.
+- **Type values below the knobs**　Click the FREQ, GAIN or Q readout and type `1.25k`, `-2.5 dB` or `1.4`. Enter applies the value, Tab moves to the next field and Esc cancels. The panel floats over the lower graph. Immersive view reveals the full curve. Ctrl+Y redoes an edit.
+- **Preset fixes**　Early static presets load again. Delete now removes the selected custom file and keeps the current sound. Factory presets are read-only. Save opens Save As for a copy. Delete and Replace show the target filename and default to Cancel.
+- **Peak warning**　The footer accounts for Output when estimating the peak gain of the static EQ curve.
+
+**Upgrade**　Quit EzEQ and extract the entire `EzEQ-0.3.1-win64.zip` over the existing folder. Settings, slots and presets stay in place. After upgrading, reselect a file under Saved once to enable direct Save and Delete. Opening an early preset leaves its file untouched. Use Save As with a new name to keep the old format.
+
 ## 0.3.0 — 2026-12-14
 
 ### 中文

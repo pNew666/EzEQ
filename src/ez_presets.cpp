@@ -34,6 +34,8 @@
 #include <windows.h>
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -45,18 +47,21 @@ using namespace ezeq;
 
 namespace {
 
-const char * kExt = ".fzeq";
-//! The same extension as a wide literal: enumeration and file opens are wide, so
-//! neither the search mask nor a path may be built from the narrow one.
-const wchar_t * kExtW = L".fzeq";
+constexpr wchar_t kExtW[] = L".fzeq";
+constexpr size_t kExtLength = sizeof(kExtW) / sizeof(wchar_t) - 1;
+
+// The storage limits count bytes. Dropping a partial character must never
+// introduce a replacement character in a file name or in the legacy label.
+void limitUtf8(std::string & text, size_t bytes) {
+	if (text.size() <= bytes) return;
+	while (bytes && (static_cast<unsigned char>(text[bytes]) & 0xC0u) == 0x80u) --bytes;
+	text.resize(bytes);
+}
+
 const wchar_t * kDirName = L"presets";
 
-//! The on-disk header: a uint32 magic, a uint32 version, then the State record as
-//! raw bytes. Kept byte-for-byte identical to what the foobar2000 component wrote -
-//! pfc's stream formatter also wrote integers in native order, and Windows has only
-//! ever been little-endian, which is what makes 'FZEQ' read as 0x51455A46. The
-//! version is bumped only when the State layout changes, never for a rewrite of the
-//! reader or writer.
+// Both the original 24-byte bands and the later 56-byte dynamic bands
+// shipped with FZEQ header version 2. See readFile for layout detection.
 const uint32_t kFileMagic = 0x51455A46;  // 'FZEQ'
 const uint32_t kFileVersion = 2;
 
@@ -131,16 +136,9 @@ std::wstring PresetStore::directoryW() {
 	return exe + L"\\" + kDirName;
 }
 
-//! UTF-8 form of directoryW(), for display and for building the path strings the
-//! window shows. No file operation ever uses this: it exists so a path can be
-//! printed, and this conversion is the only place the wide path is narrowed.
-pfc::string8 PresetStore::directory() {
-	return pfc::string8(pfc::detail::wideToUtf8(directoryW().c_str()));
-}
-
-//! Strips characters that cannot appear in a Windows file name, so a preset
-//! called "Vocal / Air" does not silently fail to save.
-pfc::string8 PresetStore::sanitize(const char * name) {
+// Only a newly entered name passes through this function. In particular,
+// the 60-byte limit must never be applied to a file found on disk.
+std::string PresetStore::fileStem(const char * name) {
 	std::string out;
 	for (const char * p = name; p && *p; ++p) {
 		const unsigned char c = (unsigned char)*p;
@@ -150,41 +148,85 @@ pfc::string8 PresetStore::sanitize(const char * name) {
 		else
 			out += (char)c;
 	}
-	// Windows drops leading and trailing spaces when a file is created, so a name
-	// with them would collide with the same name without them; pfc's trim(' ') did
-	// this, and the file name has to keep doing it.
-	std::string::size_type first = 0, last = out.size();
-	while (first < last && out[first] == ' ') ++first;
-	while (last > first && out[last - 1] == ' ') --last;
-	out = out.substr(first, last - first);
-	if (out.empty()) out = "preset";
-	// Keep well clear of MAX_PATH when combined with the install directory.
-	if (out.size() > 60) out.resize(60);
-	return pfc::string8(out);
+	const auto first = out.find_first_not_of(' ');
+	if (first == std::string::npos) return "preset";
+	out = out.substr(first, out.find_last_not_of(' ') - first + 1);
+	limitUtf8(out, 60);
+	// Truncation itself can expose a space at the new end.
+	while (!out.empty() && out.back() == ' ') out.pop_back();
+	return out;
 }
 
-//! Writes magic, version, State - in that order, with no framing or padding between
-//! them. A version 2 .fzeq file written by the foobar2000 component is byte-identical
-//! to one written here; only the API putting the bytes on disk has changed.
-bool PresetStore::writeFile(const std::wstring & path, const State & s) {
-	const HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
-	                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (h == INVALID_HANDLE_VALUE) return false;
+void PresetStore::label(State & s, const std::string & stem) {
+	std::string display = stem;
+	limitUtf8(display, sizeof(s.name) - 1);
+	std::memset(s.name, 0, sizeof(s.name));
+	copyName(s.name, display.c_str());
+}
 
+bool PresetStore::isFactory(const std::string & stem) {
+	const auto want = pfc::detail::utf8ToWide(stem.c_str());
+	for (t_size i = 0; i < factoryPresetCount(); ++i) {
+		const auto name = pfc::detail::utf8ToWide(factoryPresetName(i));
+		if (CompareStringOrdinal(want.c_str(), -1, name.c_str(), -1, TRUE) == CSTR_EQUAL)
+			return true;
+	}
+	return false;
+}
+
+// Build a complete version-2 record beside its target. CREATE_NEW ensures
+// that a failed save can only clean up its own temporary file.
+bool PresetStore::writeFile(const std::wstring & path, const std::string & stem,
+                            const State & s, bool replace) {
+	// Shared gate for Save As and direct overwrite. An older saved copy
+	// with a reserved name remains readable and removable.
+	if (path.empty() || stem.empty() || isFactory(stem)) return false;
+	State saved = s;
+	label(saved, stem);
+	const std::wstring tmp = path.substr(0, path.find_last_of(L'\\') + 1) +
+		L"~eq-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L".tmp";
+	const HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+	                             CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (h == INVALID_HANDLE_VALUE) return false;
 	const uint32_t header[2] = { kFileMagic, kFileVersion };
 	DWORD written = 0;
-	bool ok = WriteFile(h, header, (DWORD)sizeof(header), &written, nullptr) != FALSE
-	          && written == (DWORD)sizeof(header);
+	bool ok = WriteFile(h, header, (DWORD)sizeof(header), &written, nullptr) && written == sizeof(header)
+	       && WriteFile(h, &saved, (DWORD)sizeof(saved), &written, nullptr) && written == sizeof(saved)
+	       && FlushFileBuffers(h);
+	if (!CloseHandle(h)) ok = false;
 	if (ok) {
-		written = 0;
-		ok = WriteFile(h, &s, (DWORD)sizeof(s), &written, nullptr) != FALSE
-		     && written == (DWORD)sizeof(s);
+		// A replacement must still have an original. A new file must never
+		// overwrite another file created between scanning and writing.
+		ok = replace ? ReplaceFileW(path.c_str(), tmp.c_str(), nullptr, 0, nullptr, nullptr) != FALSE
+		             : MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
 	}
-	CloseHandle(h);
-	// A short write leaves a truncated file behind, exactly as the original did: its
-	// magic and version still read back, but the State read comes up short, so the
-	// file is rejected on load rather than half-applied.
-	return ok;
+	if (!ok) {
+		const DWORD error = GetLastError();
+		DeleteFileW(tmp.c_str());
+		SetLastError(error);
+		return false;
+	}
+	refresh();
+	return true;
+}
+
+// A current State can also have version == 2. Reject torn current files
+// cut down to the old size: in a v2 file every 24-byte band slot (including
+// unused ones) starts with an enabled flag and a filter type.
+static bool validLegacyPreset(const StateV2 &s) {
+	if (s.version != 2 || s.pointCount < 0 || s.pointCount > MAX_BANDS ||
+	    s.activeBand < 0 || s.activeBand >= std::max(1, s.pointCount) ||
+	    !std::isfinite(s.outputGainDb) || (s.analysisOn != 0 && s.analysisOn != 1) ||
+	    (s.bypass != 0 && s.bypass != 1)) return false;
+	for (int i = 0; i < MAX_BANDS; ++i) {
+		const auto &b = s.bands[i];
+		if ((b.enabled != 0 && b.enabled != 1) || b.type < 0 || b.type >= FT_COUNT)
+			return false;
+		if (i < s.pointCount && (!(b.freq > 0) || !(b.q > 0) ||
+		    !std::isfinite(b.freq) || !std::isfinite(b.gainDb) || !std::isfinite(b.q)))
+			return false;
+	}
+	return true;
 }
 
 bool PresetStore::readFile(const std::wstring & path, State & out) {
@@ -194,17 +236,21 @@ bool PresetStore::readFile(const std::wstring & path, State & out) {
 
 	uint32_t header[2] = { 0, 0 };
 	DWORD got = 0;
-	bool ok = ReadFile(h, header, (DWORD)sizeof(header), &got, nullptr) != FALSE
-	          && got == (DWORD)sizeof(header)
-	          && header[0] == kFileMagic && header[1] == kFileVersion;
+	LARGE_INTEGER size{};
+	const bool validHeader = GetFileSizeEx(h, &size) &&
+		ReadFile(h, header, sizeof(header), &got, nullptr) && got == sizeof(header) &&
+		header[0] == kFileMagic && header[1] == kFileVersion;
 
-	// Read the record into a local and copy it out only once it is complete: a
-	// truncated file must not leave the caller holding half a curve.
-	State loaded = {};
-	if (ok) {
-		got = 0;
-		ok = ReadFile(h, &loaded, (DWORD)sizeof(loaded), &got, nullptr) != FALSE
-		     && got == (DWORD)sizeof(loaded);
+	// Decode a complete record in memory. Merely selecting an old preset must
+	// neither convert the file on disk nor expose a partial state to the UI.
+	State loaded{};
+	bool ok = false;
+	if (validHeader && size.QuadPart == LONGLONG(sizeof(header) + sizeof(State))) {
+		ok = ReadFile(h, &loaded, sizeof(loaded), &got, nullptr) && got == sizeof(loaded);
+	} else if (validHeader && size.QuadPart == LONGLONG(sizeof(header) + sizeof(StateV2))) {
+		StateV2 old{};
+		ok = ReadFile(h, &old, sizeof(old), &got, nullptr) && got == sizeof(old) && validLegacyPreset(old);
+		if (ok) loaded = stateFromV2(old);
 	}
 	CloseHandle(h);
 	if (!ok) return false;
@@ -219,79 +265,85 @@ bool PresetStore::readFile(const std::wstring & path, State & out) {
 //! the library silently empty.
 void PresetStore::refresh() {
 	m_names.clear();
+	m_files.clear();
 
 	const std::wstring dir = directoryW();
-	if (dir.empty()) return;   // no module path, so no library to enumerate
-
-	// Create it on demand: an empty library is a valid state and a missing directory
-	// is not worth reporting. ERROR_ALREADY_EXISTS is the normal outcome here and is
-	// deliberately ignored.
+	if (dir.empty()) return;
 	CreateDirectoryW(dir.c_str(), nullptr);
-
-	WIN32_FIND_DATAW fd = { 0 };
+	WIN32_FIND_DATAW fd{};
 	const std::wstring mask = dir + L"\\*" + kExtW;
 	const HANDLE h = FindFirstFileW(mask.c_str(), &fd);
 	if (h == INVALID_HANDLE_VALUE) return;
 	do {
 		if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-		std::string n = pfc::detail::wideToUtf8(fd.cFileName);
-		if (n.size() > 5) {
-			n.resize(n.size() - 5);   // strip ".fzeq"
-			m_names.push_back(n);
-		}
+		const std::wstring file(fd.cFileName);
+		// Win32 wildcards may also match a short (8.3) alias.
+		if (file.size() <= kExtLength ||
+		    CompareStringOrdinal(file.c_str() + file.size() - kExtLength, -1, kExtW, -1, TRUE) != CSTR_EQUAL)
+			continue;
+		m_files.push_back(file);
 	} while (FindNextFileW(h, &fd));
 	FindClose(h);
-	std::sort(m_names.begin(), m_names.end(),
-		[](const pfc::string8 & a, const pfc::string8 & b) {
-			return pfc::stricmp_ascii(a.get_ptr(), b.get_ptr()) < 0;
-		});
+	std::sort(m_files.begin(), m_files.end(), [](const std::wstring & a, const std::wstring & b) {
+		return CompareStringOrdinal(a.c_str(), int(a.size()-kExtLength),
+		                            b.c_str(), int(b.size()-kExtLength), TRUE) == CSTR_LESS_THAN;
+	});
+	for (const auto & file : m_files)
+		m_names.emplace_back(pfc::detail::wideToUtf8(file.substr(0, file.size()-kExtLength).c_str()));
 }
 
-//! Wide path of the preset at `index`, built exactly the way refresh() builds its
-//! search mask. Empty when there is no directory or no such index.
-//!
-//! The name travels back through UTF-8 to get here, which is exact for every name
-//! the window can display: sanitize() produced that UTF-8 from the wide file name in
-//! the first place.
 std::wstring PresetStore::pathOfW(t_size index) const {
+	if (index >= count()) return {};
 	const std::wstring dir = directoryW();
-	if (dir.empty() || index >= m_names.size()) return std::wstring();
-	return dir + L"\\" + pfc::detail::utf8ToWide(sanitize(m_names[index].get_ptr()).get_ptr()) + kExtW;
+	if (dir.empty()) return {};
+	return dir + L"\\" + m_files[index];
 }
 
 pfc::string8 PresetStore::pathOf(t_size index) const {
-	pfc::string8 p = directory();
-	if (index < m_names.size()) {
-		p << "\\" << sanitize(m_names[index].get_ptr()) << kExt;
+	return pfc::string8(pfc::detail::wideToUtf8(pathOfW(index).c_str()));
+}
+
+t_size PresetStore::find(const std::string & stem) const {
+	if (stem.empty()) return count();
+	for (t_size i = 0; i < count(); ++i)
+		if (stem == m_names[i].get_ptr()) return i;
+	const auto want = pfc::detail::utf8ToWide(stem.c_str());
+	t_size match = count();
+	for (t_size i = 0; i < count(); ++i) {
+		const auto & file = m_files[i];
+		if (CompareStringOrdinal(file.c_str(), int(file.size()-kExtLength), want.c_str(), -1, TRUE) != CSTR_EQUAL)
+			continue;
+		if (match != count()) return count(); // ambiguous in a case-sensitive folder
+		match = i;
 	}
-	return p;
+	return match;
 }
 
 bool PresetStore::exists(const char * name) const {
-	const pfc::string8 want = sanitize(name);
-	for (t_size i = 0; i < m_names.size(); ++i) {
-		if (pfc::stricmp_ascii(sanitize(m_names[i].get_ptr()).get_ptr(), want.get_ptr()) == 0)
-			return true;
-	}
-	return false;
+	return find(fileStem(name)) != count();
 }
 
 bool PresetStore::load(t_size index, State & out) const {
-	if (index >= m_names.size()) return false;
-	return readFile(pathOfW(index), out);
+	if (index >= count() || !readFile(pathOfW(index), out)) return false;
+	// A file may have been renamed or carry an obsolete embedded label.
+	label(out, m_names[index].get_ptr());
+	return true;
 }
 
-bool PresetStore::save(const char * name, const State & s) {
-	const std::wstring dir = directoryW();
-	if (dir.empty()) return false;
-	// refresh() does this too, but a save can arrive before the first refresh on a
-	// fresh install, and CreateFileW will not create the directory for us.
-	CreateDirectoryW(dir.c_str(), nullptr);
-
-	const std::wstring path = dir + L"\\" + pfc::detail::utf8ToWide(sanitize(name).get_ptr()) + kExtW;
-	if (!writeFile(path, s)) return false;
+bool PresetStore::save(const char * name, const State & s, bool replaceExisting) {
+	const std::string stem = fileStem(name);
+	const std::wstring wide = pfc::detail::utf8ToWide(stem.c_str());
+	if (wide.empty() || pfc::detail::wideToUtf8(wide.c_str()) != stem) return false;
 	refresh();
-	return true;
+	const t_size index = find(stem);
+	if (index < count()) return replaceExisting && overwrite(index, s);
+	const auto dir = directoryW();
+	if (dir.empty()) return false;
+	return writeFile(dir + L"\\" + wide + kExtW, stem, s, false);
+}
+
+bool PresetStore::overwrite(t_size index, const State & s) {
+	return index < count() && writeFile(pathOfW(index), m_names[index].get_ptr(), s, true);
 }
 
 bool PresetStore::erase(t_size index) {

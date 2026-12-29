@@ -60,6 +60,7 @@
 #include "ez_spectrum.h"
 #include "ez_keys.h"
 #include "ez_edits.h"
+#include "ez_value.h"
 #include "ez_theme.h"
 
 #pragma comment(lib, "gdiplus.lib")
@@ -89,48 +90,29 @@ void ensureGdiplus() {
 const int kDefaultWinW = 940;
 const int kDefaultWinH = 640;
 
-// Palette for points. Eight distinct hues, cycled by point index: with up to
-// MAX_BANDS points the colours repeat, which is fine because the node labels and
-// the strip carry the identity, and it keeps every hue distinguishable.
-const Color kBandColor[8] = {
-	Color(255, 232, 178,  44),  // amber
-	Color(255, 106, 200, 255),  // cyan
-	Color(255, 190, 120, 255),  // violet
-	Color(255,  92, 214, 130),  // green
-	Color(255, 255, 122, 122),  // red
-	Color(255, 255, 190,  70),  // orange
-	Color(255, 120, 150, 255),  // blue
-	Color(255, 230, 120, 220),  // magenta
-};
+// The order of the points is independent of the view theme.
+inline const Color &bandColor(int b) {
+	constexpr int n = int(sizeof(current.bands)/sizeof(current.bands[0]));
+	return current.bands[((b % n) + n) % n];
+}
 
-const int kPaletteSize = sizeof(kBandColor) / sizeof(kBandColor[0]);
-
-//! Colour of a point. Cycled so the palette never runs out.
-inline const Color & bandColor(int b) { return kBandColor[((b % kPaletteSize) + kPaletteSize) % kPaletteSize]; }
-
-//! livePoints / selIndex / hasSelection come from ez_model.h: one definition of
+// Geometry, hit testing and DIBs are all in device pixels. Only control metrics
+// scale. The analyser continues to address the native pixel grid directly.
+float g_uiScale = 1.f;
+int uiPx(int value) { return (int)std::lround(value * g_uiScale); }
+float ui(float value) { return value * g_uiScale; }
+RECT uiRect(RECT r) { return {uiPx(r.left),uiPx(r.top),uiPx(r.right),uiPx(r.bottom)}; }
 
 const int kGraphTopPad  = 14;
-//! Room under the plot for the two label rows that live there: the frequency
-//! ticks, and below them the OUTPUT caption belonging to the slider column.
-//!
-//! It was 22, which is exactly one row. The OUTPUT caption was then drawn on the
-//! same baseline as the tick labels, in the next column over, and because "20k"
-//! is centred on the graph's right edge it overhung into that column and the two
-//! printed as one word: "20kOUTPUT". Clamping the tick label is half the fix -
-//! the two still touch - so the band is opened up to hold both rows and the
-//! caption gets a line of its own.
-const int kGraphBotPad  = 40;
+// The floating plate may overlap the axis. Output owns a separate column.
+const int kGraphBotPad  = 28;
 const int kGraphSidePad = 12;
 const int kHeaderH      = 40;
-//! Panel height. The knob ring is radius 34 plus its label, so anything under 95
-//! clips it; the left block needs 2 + 34 (row) + 8 + 22 (Wide highs) + 8 = 74. This
-//! is the row height that satisfies both with a little air.
-// The floating band island. Small on purpose: it covers part of the graph while it
-// is up, so every pixel it takes is a pixel of curve the user cannot see. Two rows
-// - the controls, then the three knobs - is what the content needs and no more.
-const int kIslandW       = 404;
-const int kIslandH       = 132;
+const int kHeaderInset  = 4;
+const int kPlateGap     = 8;
+// A compact field row, dial faces with legends and a separate editable readout.
+const int kIslandW = 404;
+const int kIslandH = 160;
 //! The four dynamic controls the wing shows, one per column: THR, RATIO, ATK, REL.
 const int kDynKnobCount  = 4;
 //! One column of the wing, and the wing's width: a 4 px inset plus one column per control.
@@ -155,19 +137,19 @@ const int kDynStripTop   = 26;
 //! which is the scale EQuart's knob uses for the same arc (its `gain / 48.0`), so a typical
 //! 3-6 dB of action shows as 5-10 px and a full 12 dB range as 19 px.
 const double kGainBarFullScaleDb = 48.0;
-const int kIslandControlH = 44;   //!< power switch, shape and slope, in one row
+const int kIslandControlH = 46;   //!< power switch, shape and slope, in one row
 //! The island`s dismiss button, in island-local pixels.
 //!
 //! Painted by drawPanel and hit-tested by the island window, so the two cannot
 //! disagree about where it is.
-RECT islandCloseRect() { return RECT{ kIslandW - 30, 6, kIslandW - 6, 30 }; }
+RECT islandCloseRect() { return uiRect({ kIslandW - 30, 6, kIslandW - 6, 30 }); }
 
 //! The hold-to-listen button: directly under the close X, the same 24x24 footprint.
 //!
 //! That edge of the plate is the one column that is always free (the fields stop at island-x
 //! 364), and putting it under the X is what EQuart's action column does - the two controls a
 //! person reaches for while working on a point are in the same place.
-RECT islandListenRect() { return RECT{ kIslandW - 30, 34, kIslandW - 6, 58 }; }
+RECT islandListenRect() { return uiRect({ kIslandW - 30, 34, kIslandW - 6, 58 }); }
 //! Reserved at the top of the panel for the band-info line. Zero now, because
 //! that line is gone: the selected point is outlined, and the shape and slope
 //! are in the two dropdowns below.
@@ -181,44 +163,12 @@ RECT islandListenRect() { return RECT{ kIslandW - 30, 34, kIslandW - 6, 58 }; }
 //! sitting it in a row of per-band knobs read wrong and the drag felt wrong; it
 //! is now a vertical slider beside the graph (kOutSliderW).
 const int kKnobCount    = 3;
-//! Knob indices 0..2 are FREQ/GAIN/Q. The four dynamic ones are THR/RATIO/ATK/REL, indexed
-//! after them so that hit tests and drags can treat them as one space. The count is
-//! declared next to the wing's geometry (kDynKnobCount) - the wing is one column per knob.
-enum { kKnobThreshold = 3, kKnobRatio = 4, kKnobAttack = 5, kKnobRelease = 6 };
-const int kKnobCountAll = kKnobCount + kDynKnobCount;
-//! The wing's width as of the last paint, for the painter's divider only.
-//!
-//! Whether the wing exists is asked of `App::dynWing`, not of a flag: a stale "the wing
-//! is showing" is what made the wheel be swallowed over a wing that was not there.
-
-//! Widest a knob column may get.
-//!
-//! The columns used to divide whatever width was left, so on a 940 px window the
-//! three knobs sat about 250 px apart and the FREQ/GAIN/Q numbers - which are read
-//! together, constantly - were far enough apart to need eye movement. The knobs
-//! themselves never got bigger (the radius is limited by the panel's height, not
-//! its width), so the extra width bought nothing but distance. Cap the column and
-//! centre the row instead.
-//!
-//! 112, not 132: at 132 the Q column reached island-x 395 - over the hold-to-listen
-//! button, which starts at 374 - and the knob hit box is the whole column, so reaching for
-//! the headphones grabbed Q instead. 112 puts the third column's right edge at 370 and
-//! keeps 4 px of clearance, and the row still fits "1.00 kHz" in its value ring.
+// The dynamic wing has four sliders. Slider geometry always uses zero-based indices.
+enum { kKnobThreshold, kKnobRatio, kKnobAttack, kKnobRelease };
+static_assert(kKnobRelease + 1 == kDynKnobCount);
+// The last column ends before the listen button.
 const int kKnobColMaxW   = 112;
-//! Width of the panel's left block: the band's shape controls.
-//!
-//! 12 px inset + 34 (power) + 10 + 190 (shape) + 8 + 130 (slope) + 12 = 396.
-//! The block grew with the controls: at 150% scaling a 26 px dropdown with 11 px
-//! text was too small to read, which is the whole reason this round exists, and a
-//! readable one needs the width to match.
-//! knobGeometry() reads this rather than repeating a number: the two were the
-//! same literal in two places before, and the failure mode is knobs drawn on top
-//! of the dropdowns.
-//! Height of the band-controls row and the size of the power switch.
-//!
-//! 34 px is not a round number for its own sake: it is what holds 13 px text with
-//! 10 px of padding above and below, and it is the height the three header icon
-//! buttons use, so the window has one control height rather than four.
+// Shared row for power, shape, slope and DYN.
 const int kBandRowH     = 34;
 const int kBandShapeW   = 140;
 const int kBandSlopeW   = 104;
@@ -233,31 +183,17 @@ const int kBandSlopeW   = 104;
 const int kBandCtrlY    = 8;
 const int kBandPowerX   = 10;
 const int kBandShapeX   = 52;
-const int kBandSlopeX   = kBandShapeX + kBandShapeW + 8;   // 236
-//! Dropped-list height of the shape dropdown: closed field (~36 px) plus every item
-//! at 26 px, so the list never needs a scrollbar. A system scrollbar inside an
-//! otherwise dark dropdown is a bright grey bar with 3D arrows, and there is no
-//! supported way to recolour it - the only way to keep it off the screen is to not
-//! overflow. Eight shapes: the table is fixed, so this number is.
-const int kBandListH    = 252;
-
-//! The slope field, in island-local pixels.
-//!
-//! Three places must agree about this rectangle and they are three different
-//! places: drawPanel paints it, onIslandControlClick hit-tests the click that opens it,
-//! the popup list is anchored to it. One function, so the only way they can
-//! disagree is if the function is wrong - which is a bug you can see, not a field
-//! that is drawn in one place and clickable in another.
+const int kBandSlopeX   = kBandShapeX + kBandShapeW + 8;
 //! The power switch, in island-local pixels. Drawn by the island, hit-tested there.
 RECT islandPowerRect() {
-	return RECT{ kBandPowerX, kBandCtrlY, kBandPowerX + kBandRowH, kBandCtrlY + kBandRowH };
+	return uiRect({ kBandPowerX, kBandCtrlY, kBandPowerX + kBandRowH, kBandCtrlY + kBandRowH });
 }
 //! The shape field, in island-local pixels. Same three consumers as the slope field.
 RECT islandShapeField() {
-	return RECT{ kBandShapeX, kBandCtrlY, kBandShapeX + kBandShapeW, kBandCtrlY + kBandRowH };
+	return uiRect({ kBandShapeX, kBandCtrlY, kBandShapeX + kBandShapeW, kBandCtrlY + kBandRowH });
 }
 RECT islandSlopeField() {
-	return RECT{ kBandSlopeX, kBandCtrlY, kBandSlopeX + kBandSlopeW, kBandCtrlY + kBandRowH };
+	return uiRect({ kBandSlopeX, kBandCtrlY, kBandSlopeX + kBandSlopeW, kBandCtrlY + kBandRowH });
 }
 //! The dynamic switch, always visible for a selected band.
 //!
@@ -266,18 +202,15 @@ RECT islandSlopeField() {
 //! exactly that by the person using it. A switch that is always drawn cannot be
 //! undiscoverable, and it is one click in both directions.
 RECT islandDynField() {
-	return RECT{ kBandSlopeX + kBandSlopeW + 8, kBandCtrlY,
-	             kBandSlopeX + kBandSlopeW + 8 + 52, kBandCtrlY + kBandRowH };
+	return uiRect({ kBandSlopeX + kBandSlopeW + 8, kBandCtrlY,
+	             kBandSlopeX + kBandSlopeW + 8 + 52, kBandCtrlY + kBandRowH });
 }
-//! Width reserved at the right end of the tab strip. Zero now that the Log dB
-//! checkbox that used to live there is gone.
-const int kStripRightW  = 0;
 //! Width of the vertical output-trim slider column, right of the graph.
-const int kOutSliderW   = 34;
+const int kOutSliderW   = 48;
 const int kFooterH      = 26;
 const int kMargin       = 8;
-const int kNodeR        = 6;
-const int kNodeHitR     = 11;
+const int kNodeR        = 8;
+const int kNodeHitR     = 12;
 // ---------------------------------------------------------------------------
 // Header geometry.
 //
@@ -296,15 +229,8 @@ const int kNodeHitR     = 11;
 // is not correct.
 // ---------------------------------------------------------------------------
 
-//! Width of the wordmark block, measured from the header's left edge. It leaves room
-//! for the "EzEQ / parametric EQ" wordmark, which is painted rather than created as a
-//! control, and it is also what the wordmark's hit test uses (minus the gap): the block
-//! is drawn 102 px wide, so the block is clickable 102 px wide.
-//!
-//! It is not the dropdown's left edge and has not been since 0.2.9: the bypass switch and
-//! the three view buttons come first now, and headerGeometry() works the dropdown's left
-//! edge out from those.
-const int kHeaderWordmarkW = 108;
+// Leave the version visible even at the minimum width.
+const int kHeaderWordmarkW = 76;
 const int kHeaderBtnH      = 32;
 const int kHeaderGap       = 6;
 //! One width for all three header buttons now that they are icons.
@@ -360,7 +286,7 @@ const int kSlotTabSharePct = 31;
 const int kSlotTabMaxW     = 150;
 //! Smallest a slot tab may be. Below this the letter inside is not readable, and
 //! the layout would rather stop shrinking than draw three unreadable chips.
-const int kSlotTabMinW     = 40;
+const int kSlotTabMinW     = 34;
 
 //! Shown in the header and kept in step with the packaging script's default.
 //!
@@ -377,17 +303,6 @@ const wchar_t * kAppVersion = L"" EZEQ_VERSION_STR;
 //! windowSizeLoad, which has to clamp a restored size to the same floor.
 //! See kMinWindowW / kMinWindowH there.
 
-const double kFMin = 20.0;
-const double kFMax = 20000.0;
-const double kDbRange = 20.0;   // graph shows -20 .. +20 dB
-//! Range of Q, and it is a deliberate copy of Pro-Q's: at 0.025 a sloped bell
-//! spans eleven octaves, i.e. the whole audiograph from 20 Hz to 20 kHz and past
-//! both ends, and at 40 it is a single vertical line. Narrower than that and the
-//! bottom of the range could not raise "the whole band" - the thing the slope
-//! control is for. The knob is logarithmic over this range, so each notch is the
-//! same ratio everywhere.
-const double kQMin = 0.025;
-const double kQMax = 40.0;
 //! Range of the global output trim, in dB either way.
 const double kOutRange = 24.0;
 //! Exponent of the "wide highs" frequency axis.
@@ -544,7 +459,6 @@ struct Layout {
 	RECT client;
 	RECT header;
 	RECT graph;
-	RECT strip;
 	RECT panel;
 	RECT footer;
 };
@@ -555,43 +469,27 @@ Layout computeLayout(const RECT & client) {
 	const int W = client.right - client.left;
 	const int H = client.bottom - client.top;
 
-	int y = kMargin;
-	L.header.left = kMargin;
-	L.header.right = W - kMargin;
+	int y = uiPx(kMargin);
+	L.header.left = uiPx(kMargin);
+	L.header.right = W - uiPx(kMargin);
 	L.header.top = y;
-	L.header.bottom = y + kHeaderH;
-	y = L.header.bottom + 4;
+	L.header.bottom = y + uiPx(kHeaderH);
+	y = L.header.bottom + uiPx(kHeaderInset);
 
-	L.footer.left = kMargin;
-	L.footer.right = W - kMargin;
-	L.footer.top = H - kMargin - kFooterH;
-	L.footer.bottom = H - kMargin;
+	L.footer.left = uiPx(kMargin);
+	L.footer.right = W - uiPx(kMargin);
+	L.footer.top = H - uiPx(kMargin) - uiPx(kFooterH);
+	L.footer.bottom = H - uiPx(kMargin);
 
-	// The band controls used to occupy a 112 px strip here. They float over the
-	// graph now (see g_island), so the graph takes the space back and the window
-	// reads as a graph with a header and a status line, not as a form.
+	// The island overlays the lower plot. Opening it, moving it or switching to
+	// immersive view must never change the data coordinates under the cursor.
 	L.panel = g_island;
 
-	// The per-band tab strip used to occupy 26 px here, one tab per point, labelled
-	// "1 Bell", "2 Low Shelf". It is gone: the selected point is already drawn with
-	// an outline, and the shape it used to name is in the panel's dropdown. Both
-	// of its jobs were being done twice, so the graph takes the space back.
-	//
-	// `strip` stays in the Layout as a zero-height anchor at the graph's lower
-	// edge, because that is the only thing anything still asks it for.
-	L.strip.left = kMargin;
-	L.strip.right = W - kMargin;
-	L.strip.bottom = L.footer.top - 4;
-	L.strip.top = L.strip.bottom;
-
-	L.graph.left = kMargin + kGraphSidePad;
-	// kOutSliderW is subtracted here rather than being drawn over the graph, so
-	// the slider column and the plot never overlap and the graph keeps its own
-	// width honest. The vertical extent is the graph's own, because the slider
-	// reads as a level control for the curve beside it.
-	L.graph.right = W - kMargin - kGraphSidePad - kOutSliderW;
-	L.graph.top = y + kGraphTopPad;
-	L.graph.bottom = L.strip.top - 4 - kGraphBotPad;
+	L.graph.left = uiPx(kMargin) + uiPx(kGraphSidePad);
+	// The output fader keeps a dedicated column beside the graph and controls.
+	L.graph.right = W - uiPx(kMargin) - uiPx(kGraphSidePad) - uiPx(kOutSliderW);
+	L.graph.top = y + uiPx(kGraphTopPad);
+	L.graph.bottom = L.footer.top - uiPx(kGraphBotPad);
 	if (L.graph.bottom < L.graph.top + 60) L.graph.bottom = L.graph.top + 60;
 	if (L.graph.right < L.graph.left + 120) L.graph.right = L.graph.left + 120;
 	return L;
@@ -615,7 +513,7 @@ struct HeaderGeom {
 
 HeaderGeom headerGeometry(const Layout & L) {
 	HeaderGeom hg;
-	const int y = L.header.top + (kHeaderH - kHeaderBtnH) / 2;
+	const int y = L.header.top + (uiPx(kHeaderH) - uiPx(kHeaderBtnH)) / 2;
 
 	// Right cluster first: decide how much of the bar the tabs get, then let the
 	// dropdown take the rest. Order matters. 0.2.0 did it the other way round - a
@@ -623,8 +521,8 @@ HeaderGeom headerGeometry(const Layout & L) {
 	// dropdown was to widen everything left of it, and the tabs could never shrink.
 	const int headerW = L.header.right - L.header.left;
 	int slotTotal = headerW * kSlotTabSharePct / 100;
-	if (slotTotal > kSlotTabMaxW * kSlotCount) slotTotal = kSlotTabMaxW * kSlotCount;
-	if (slotTotal < kSlotTabMinW * kSlotCount) slotTotal = kSlotTabMinW * kSlotCount;
+	if (slotTotal > uiPx(kSlotTabMaxW) * kSlotCount) slotTotal = uiPx(kSlotTabMaxW) * kSlotCount;
+	if (slotTotal < uiPx(kSlotTabMinW) * kSlotCount) slotTotal = uiPx(kSlotTabMinW) * kSlotCount;
 
 	// Everything the left cluster must spend before the dropdown gets a pixel:
 	// wordmark, the bypass switch and its gap, the three mode buttons and their gaps, the
@@ -634,56 +532,56 @@ HeaderGeom headerGeometry(const Layout & L) {
 	// The switch and the mode buttons sit between the wordmark and the dropdown, so the
 	// dropdown's RIGHT edge does not move: it loses their width off its left end, which is
 	// what "the dropdown shrinks to the right" means at this resolution.
-	const int modeTotal = kModeBtnW * kViewModeCount + kHeaderGap * (kViewModeCount + 1);
-	const int needRight = kHeaderBtnW * 4 + kHeaderGap * 4;
-	const int leftFixed = kHeaderWordmarkW + kHeaderGap + kBypassW + modeTotal + needRight + 4;
+	const int modeTotal = uiPx(kModeBtnW) * kViewModeCount + uiPx(kHeaderGap) * (kViewModeCount + 1);
+	const int needRight = uiPx(kHeaderBtnW) * 4 + uiPx(kHeaderGap) * 4;
+	const int leftFixed = uiPx(kHeaderWordmarkW) + uiPx(kHeaderGap) + uiPx(kBypassW) + modeTotal + needRight + 4;
 	int comboW = headerW - slotTotal - leftFixed;
-	if (comboW < kPresetComboMinW) comboW = kPresetComboMinW;
-	if (comboW > kPresetComboMaxW) comboW = kPresetComboMaxW;
+	if (comboW < uiPx(kPresetComboMinW)) comboW = uiPx(kPresetComboMinW);
+	if (comboW > uiPx(kPresetComboMaxW)) comboW = uiPx(kPresetComboMaxW);
 
-	int x = L.header.left + kHeaderWordmarkW + kHeaderGap;
+	int x = L.header.left + uiPx(kHeaderWordmarkW) + uiPx(kHeaderGap);
 	hg.bypass.left = x;
-	hg.bypass.right = x + kBypassW;
+	hg.bypass.right = x + uiPx(kBypassW);
 	hg.bypass.top = y;
-	hg.bypass.bottom = y + kHeaderBtnH;
-	x += kBypassW + kHeaderGap;
+	hg.bypass.bottom = y + uiPx(kHeaderBtnH);
+	x += uiPx(kBypassW) + uiPx(kHeaderGap);
 	for (int i = 0; i < kViewModeCount; ++i) {
 		hg.mode[i].left = x;
-		hg.mode[i].right = x + kModeBtnW;
+		hg.mode[i].right = x + uiPx(kModeBtnW);
 		hg.mode[i].top = y;
-		hg.mode[i].bottom = y + kHeaderBtnH;
-		x += kModeBtnW + kHeaderGap;
+		hg.mode[i].bottom = y + uiPx(kHeaderBtnH);
+		x += uiPx(kModeBtnW) + uiPx(kHeaderGap);
 	}
 	hg.preset.left = x;
 	hg.preset.right = x + comboW;
 	hg.preset.top = y;
-	hg.preset.bottom = y + kHeaderBtnH;
-	x = hg.preset.right + kHeaderGap;
+	hg.preset.bottom = y + uiPx(kHeaderBtnH);
+	x = hg.preset.right + uiPx(kHeaderGap);
 
-	const int bw[4] = { kHeaderBtnW, kHeaderBtnW, kHeaderBtnW, kHeaderBtnW };
+	const int bw[4] = { uiPx(kHeaderBtnW), uiPx(kHeaderBtnW), uiPx(kHeaderBtnW), uiPx(kHeaderBtnW) };
 	for (int i = 0; i < 4; ++i) {
 		hg.btn[i].left = x;
 		hg.btn[i].right = x + bw[i];
 		hg.btn[i].top = y;
-		hg.btn[i].bottom = y + kHeaderBtnH;
-		x += bw[i] + kHeaderGap;
+		hg.btn[i].bottom = y + uiPx(kHeaderBtnH);
+		x += bw[i] + uiPx(kHeaderGap);
 	}
 
 	// Right cluster: the tabs fill whatever is left, so there is no dead gap
 	// between the two clusters at any window width.
 	int slotLeft = x + 4;
 	const int slotRight = L.header.right;
-	if (slotRight - slotLeft < kSlotTabMinW * kSlotCount) {
+	if (slotRight - slotLeft < uiPx(kSlotTabMinW) * kSlotCount) {
 		// Below the enforced minimum this cannot be satisfied; keep the tabs on
 		// the right edge and let them be cramped rather than off-window.
-		slotLeft = std::max<int>(x + 4, slotRight - kSlotTabMinW * kSlotCount);
+		slotLeft = std::max<int>(x + 4, slotRight - uiPx(kSlotTabMinW) * kSlotCount);
 	}
 	const int avail = std::max<int>(1, slotRight - slotLeft);
 	for (int i = 0; i < kSlotCount; ++i) {
 		hg.slot[i].left   = slotLeft + avail * i / kSlotCount;
 		hg.slot[i].right  = slotLeft + avail * (i + 1) / kSlotCount;
 		hg.slot[i].top    = y;
-		hg.slot[i].bottom = y + kHeaderBtnH;
+		hg.slot[i].bottom = y + uiPx(kHeaderBtnH);
 	}
 	// Gutter between adjacent tabs, taken off the left tab's right edge.
 	for (int i = 0; i + 1 < kSlotCount; ++i) hg.slot[i].right -= 2;
@@ -858,7 +756,7 @@ enum { kMaxPaintRects = 16 };
 //! connected on a steep slope instead of leaving a dot per column.
 struct AnalyserCols {
 	int gw = 0;
-	std::vector<double> fillTop;
+	std::vector<double> fillTop, edgeRadius;
 	std::vector<double> holdLo, holdHi;
 	void resize(int n) {
 		gw = n;
@@ -867,6 +765,7 @@ struct AnalyserCols {
 		// plus a fill of 3 x 1300 doubles on every analyser tick.
 		if ((int)fillTop.size() < n) {
 			fillTop.resize((size_t)n);
+			edgeRadius.resize((size_t)n);
 			holdLo.resize((size_t)n);
 			holdHi.resize((size_t)n);
 		}
@@ -882,37 +781,23 @@ struct AnalyserInk {
 	std::vector<unsigned> pb, pg, pr, inv;
 	std::vector<int>      a, r, g, b;
 	void build(int gh) {
-		// The same two colours the old LinearGradientBrush used, interpolated the way
-		// it did: GDI+ interpolates a gradient brush in premultiplied space, which is
-		// what keeps the wash teal at the bottom of the plot instead of fading to
-		// neutral grey. Lerping the four channels straight and premultiplying was
-		// measurably duller - 1 to 4 levels low in the lower half.
-		const double kTopA = 150.0, kBotA = 18.0;
-		const double kTopR = 72.0,  kBotR = 34.0;
-		const double kTopG = 176.0, kBotG = 64.0;
-		const double kTopB = 168.0, kBotB = 84.0;
+		// All tones are resolved once per plot height / palette. The upper
+		// outline and the held peaks are independent of the static EQ curve.
 		pb.assign((size_t)gh, 0); pg.assign((size_t)gh, 0);
 		pr.assign((size_t)gh, 0); inv.assign((size_t)gh, 0);
 		a.assign((size_t)gh, 0); r.assign((size_t)gh, 0);
 		g.assign((size_t)gh, 0); b.assign((size_t)gh, 0);
-		const double pa0 = kTopR * kTopA / 255.0, pa1 = kBotR * kBotA / 255.0;
-		const double pb0 = kTopG * kTopA / 255.0, pb1 = kBotG * kBotA / 255.0;
-		const double pc0 = kTopB * kTopA / 255.0, pc1 = kBotB * kBotA / 255.0;
-		for (int i = 0; i < gh; ++i) {
-			const double t = (double)i / (double)gh;
-			const double ai = kTopA + (kBotA - kTopA) * t;
-			const double pi = pa0 + (pa1 - pa0) * t;
-			const double pj = pb0 + (pb1 - pb0) * t;
-			const double pk = pc0 + (pc1 - pc0) * t;
-			pr[(size_t)i] = (unsigned)(pi + 0.5);
-			pg[(size_t)i] = (unsigned)(pj + 0.5);
-			pb[(size_t)i] = (unsigned)(pk + 0.5);
-			inv[(size_t)i] = (unsigned)(255 - (int)(ai + 0.5));
-			a[(size_t)i] = (int)(ai + 0.5);
-			const double un = (ai > 0.5) ? 255.0 / ai : 0.0;
-			r[(size_t)i] = (int)(pi * un + 0.5);
-			g[(size_t)i] = (int)(pj * un + 0.5);
-			b[(size_t)i] = (int)(pk * un + 0.5);
+		for (int i=0;i<gh;++i) {
+			const double y=double(i)/std::max(1,gh-1);
+			const Color tone=spectrumFill(current,y);
+			a[i]=tone.GetA();
+			r[i]=tone.GetR();
+			g[i]=tone.GetG();
+			b[i]=tone.GetB();
+			pr[i]=(r[i]*a[i]+127)/255;
+			pg[i]=(g[i]*a[i]+127)/255;
+			pb[i]=(b[i]*a[i]+127)/255;
+			inv[i]=255-a[i];
 		}
 	}
 };
@@ -978,6 +863,10 @@ struct App {
 	CurveEdits edits;
 	std::string editNotice;
 	PresetStore presets;
+	// UI-only full filename stems. Empty for factory and unbound curves.
+	std::string savedFiles[kSlotCount];
+	const std::string &savedFile() const { return savedFiles[activeSlot]; }
+
 
 	//! Loopback analyser. Deliberately locked to the default render endpoint:
 	//! EzEQ's curve is one global curve, so showing several spectra at once
@@ -1149,6 +1038,12 @@ struct App {
 	// interaction
 	int hoverBand = -1;
 	int hoverKnob = -1;
+	HWND valueEdit = nullptr;
+	WNDPROC editProc = nullptr;
+	HFONT valueFont = nullptr;
+	int valueIndex = -1;
+	bool valueInvalid = false;
+	std::wstring valueInitial;
 
 	//! Live dynamic state, one entry per band, written by the analyser tick (about 30 Hz)
 	//! and read by the curve paint.
@@ -1408,7 +1303,7 @@ void commit(App & a) {
 	}
 	if (a.btnSpectrum && a.edits.last.state.analysisOn != a.model.state().analysisOn)
 		InvalidateRect(a.btnSpectrum,nullptr,FALSE);
-	a.edits.observe(a.model.state(), a.activeSlot);
+	a.edits.observe(a.model.state(), a.activeSlot, a.savedFile());
 	a.model.commit();
 	// Stamping the edit time is what lets the settle timer tell a pause from a
 	// drag that is merely between two mouse-moves.
@@ -1725,7 +1620,7 @@ void paintIcon(Graphics & g, IconKind kind, REAL x, REAL y, REAL size, const Col
 		// Four bars. Lit when the analyser is on, dim when it is off - that is the whole
 		// state of this switch, so the button never needs a second look to read.
 		const bool on = app().model.state().analysisOn != 0;
-		const Color bar = on ? kAccent : Color(96, 100, 112);
+		const Color bar = on ? kAccent : blend(kCtrlEdge,kTextDim,48);
 		SolidBrush b(bar);
 		const REAL base = y + 20.f * s;
 		const REAL heights[4] = { 7.f, 13.f, 10.f, 16.f };
@@ -1768,7 +1663,7 @@ void paintIconButton(const DRAWITEMSTRUCT * dis) {
 
 	const REAL w = (REAL)(dis->rcItem.right - dis->rcItem.left);
 	const REAL h = (REAL)(dis->rcItem.bottom - dis->rcItem.top);
-	const REAL rad = 6.f;
+	const REAL rad = ui(6);
 
 	GraphicsPath p;
 	p.AddArc(1.f, 1.f, rad * 2, rad * 2, 180.f, 90.f);
@@ -1777,7 +1672,7 @@ void paintIconButton(const DRAWITEMSTRUCT * dis) {
 	p.AddArc(1.f, h - 1.f - rad * 2, rad * 2, rad * 2, 90.f, 90.f);
 	p.CloseFigure();
 
-	SolidBrush bg(pressed ? Color(255, 44, 40, 28) : Color(255, 30, 33, 40));
+	SolidBrush bg(pressed ? blend(kCtrlBg,kAccent,14) : kRaised);
 	g.FillPath(&bg, &p);
 	Pen rim(pressed ? kAccent : kCtrlEdge, 1.0f);
 	g.DrawPath(&rim, &p);
@@ -1789,8 +1684,9 @@ void paintIconButton(const DRAWITEMSTRUCT * dis) {
 
 	// 18 px in a 34 px button: enough air that the three read as a set, small
 	// enough that they do not look like buttons with no room for their glyph.
-	const REAL isz = 18.f;
-	paintIcon(g, kind, (w - isz) / 2.f, (h - isz) / 2.f, isz, kAccent);
+	const REAL isz = ui(18);
+	paintIcon(g, kind, (w - isz) / 2.f, (h - isz) / 2.f, isz,
+	          (dis->itemState & ODS_DISABLED) ? blend(kCtrlEdge,kTextDim,48) : kAccent);
 }
 
 //! Paints one mode button: the same chip as the icon buttons beside the dropdown, with
@@ -1802,7 +1698,7 @@ void paintIconButton(const DRAWITEMSTRUCT * dis) {
 static void paintModeButton(Graphics & g, const RECT & r, int mode, bool live, bool hot) {
 	const REAL w = (REAL)(r.right - r.left);
 	const REAL h = (REAL)(r.bottom - r.top);
-	const REAL rad = 6.f;
+	const REAL rad = ui(6);
 
 	GraphicsPath p;
 	p.AddArc((REAL)r.left + 1.f, (REAL)r.top + 1.f, rad * 2, rad * 2, 180.f, 90.f);
@@ -1813,19 +1709,19 @@ static void paintModeButton(Graphics & g, const RECT & r, int mode, bool live, b
 
 	// The live mode is a filled chip, the way the live A/B/C tab is: the group reads as
 	// "one of these" without anyone having to compare three outlines.
-	SolidBrush bg(live ? Color(255, 58, 63, 76)
-	                   : (hot ? Color(255, 41, 44, 53) : Color(255, 30, 33, 40)));
+	SolidBrush bg(live ? kSelected
+	                   : (hot ? kHover : kRaised));
 	g.FillPath(&bg, &p);
 	Pen rim(live ? kAccent : kCtrlEdge, live ? 1.8f : 1.0f);
 	g.DrawPath(&rim, &p);
 
 	static const IconKind kIcon[3] = { IconViewFull, IconViewImmersive, IconViewMinimal };
 	if (mode < 0 || mode >= (int)(sizeof(kIcon) / sizeof(kIcon[0]))) return;
-	const REAL isz = 18.f;
+	const REAL isz = ui(18);
 	// Unlit buttons use the same grey the unlit analyser bars use, so "off" is one
 	// colour across the header rather than two.
 	paintIcon(g, kIcon[mode], (REAL)r.left + (w - isz) / 2.f, (REAL)r.top + (h - isz) / 2.f,
-	          isz, live ? kAccent : Color(255, 96, 100, 112));
+	          isz, live ? kAccent : blend(kCtrlEdge,kTextDim,48));
 }
 
 //! The three mode buttons, over the cached header.
@@ -1859,7 +1755,7 @@ static bool apoAudible() {
 //! beside it: the header is in the static layer, and a control painted into it would have
 //! to invalidate that whole layer on every hover.
 static void drawBypassSwitch(Graphics & g, App & a, const HeaderGeom & hg) {
-	paintSwitch(g, hg.bypass, L"BYPASS", a.model.state().bypass != 0, apoAudible() ? kLiveOn : kLiveOff, a.hoverBypass);
+	paintSwitch(g, hg.bypass, L"BYPASS", a.model.state().bypass != 0, apoAudible() ? kLiveOn : kLiveOff, a.hoverBypass, g_uiScale);
 }
 
 //! One drawn field: fill, frame, text and the arrow that says it opens a list.
@@ -1882,7 +1778,7 @@ void paintField(Graphics & g, const RECT & r, const wchar_t * text, bool enabled
 	// around it. Exact pixels, no half-covered edge for the next paint to leave alone.
 	const SmoothingMode saved = g.GetSmoothingMode();
 	g.SetSmoothingMode(SmoothingModeNone);
-	SolidBrush bg(open ? Color(255, 32, 35, 43) : kCtrlBg);
+	SolidBrush bg(open ? kRaised : kCtrlBg);
 	g.FillRectangle(&bg, (INT)r.left, (INT)r.top, (INT)(r.right - r.left), (INT)(r.bottom - r.top));
 	g.SetSmoothingMode(saved);
 
@@ -1893,37 +1789,38 @@ void paintField(Graphics & g, const RECT & r, const wchar_t * text, bool enabled
 	// The arrow, drawn rather than left to a theme: a dropdown with no arrow does not
 	// read as one. Dimmed when the field cannot be opened, because an amber arrow on
 	// a dead field is a promise the control cannot keep.
-	const REAL ax = (REAL)r.right - 14.f;
+	const REAL ax = (REAL)r.right - ui(14);
 	const REAL ay = (REAL)((r.top + r.bottom) / 2) + 1.f;
 	PointF tri[3];
-	tri[0].X = ax - 4.5f; tri[0].Y = ay - 2.5f;
-	tri[1].X = ax + 4.5f; tri[1].Y = ay - 2.5f;
-	tri[2].X = ax;        tri[2].Y = ay + 3.0f;
-	SolidBrush arrow(enabled ? kAccent : Color(255, 96, 100, 112));
+	tri[0].X = ax - ui(4.5f); tri[0].Y = ay - ui(2.5f);
+	tri[1].X = ax + ui(4.5f); tri[1].Y = ay - ui(2.5f);
+	tri[2].X = ax;        tri[2].Y = ay + ui(3);
+	SolidBrush arrow(enabled ? kAccent : blend(kCtrlEdge,kTextDim,48));
 	g.FillPolygon(&arrow, tri, 3);
 
 	// 13 px, the same as the combo rows: at 150% scaling 11 px is about 7.3 logical
 	// points, legible in a screenshot and not on the screen the screenshot is of.
-	int textLeft = (INT)r.left + 8;
+	int textLeft = (INT)r.left + uiPx(8);
 	if (glyph >= 0) {
 		// The shape's own response, squashed into 20 px. 20 px with a 1.9 px stroke:
 		// at 14 px on a 150% display a bell reduces to a smudge of antialiasing - it is
 		// there, in the right place, and cannot be seen, which is worse than not drawing
 		// it at all because the code looks like it works.
-		const int gy = (INT)((r.top + r.bottom) / 2) - 10;
-		const Color gc = enabled ? Color(255, 196, 152, 44) : Color(255, 100, 104, 116);
-		paintShapeGlyph(g, textLeft + 1, gy, 20, glyph, gc, 1.9f);
-		textLeft += 28;
+		const int gy = (INT)((r.top + r.bottom) / 2) - uiPx(10);
+		const Color gc = enabled ? blend(kCtrlBg,kAccent,80) : blend(kCtrlEdge,kTextDim,54);
+		paintShapeGlyph(g, textLeft + 1, gy, uiPx(20), glyph, gc, ui(1.9f));
+		textLeft += uiPx(28);
 	}
 
 	FontFamily ff(L"Segoe UI");
-	Font f(&ff, 13.0f, FontStyleRegular, UnitPixel);
+	Font f(&ff, ui(13.0f), FontStyleRegular, UnitPixel);
 	StringFormat sf;
 	sf.SetLineAlignment(StringAlignmentCenter);
 	sf.SetFormatFlags(StringFormatFlagsNoWrap);
-	SolidBrush fg(enabled ? kAccent : Color(255, 110, 114, 126));
+	sf.SetTrimming(StringTrimmingEllipsisCharacter);
+	SolidBrush fg(enabled ? kAccent : blend(kCtrlEdge,kTextDim,60));
 	const RectF tr((REAL)textLeft, (REAL)r.top,
-	               (REAL)(r.right - textLeft - 26), (REAL)(r.bottom - r.top));
+	               (REAL)(r.right - textLeft - uiPx(26)), (REAL)(r.bottom - r.top));
 	if (text && text[0]) g.DrawString(text, -1, &f, tr, &sf, &fg);
 }
 
@@ -1947,7 +1844,7 @@ void paintPower(Graphics & g, const RECT & r, bool on, bool usable, const Color 
 
 	const REAL w = (REAL)(r.right - r.left);
 	const REAL h = (REAL)(r.bottom - r.top);
-	const REAL pad = 1.f, rad = 5.f;
+	const REAL pad = 1.f, rad = ui(5);
 
 	// Rounded square, a shade lighter than the panel so it reads as a control. The rim
 	// is only drawn when the control is live, which is what makes "lit" mean something
@@ -1958,7 +1855,7 @@ void paintPower(Graphics & g, const RECT & r, bool on, bool usable, const Color 
 	p.AddArc((REAL)r.left + w - pad - rad * 2, (REAL)r.top + h - pad - rad * 2, rad * 2, rad * 2, 0.f, 90.f);
 	p.AddArc((REAL)r.left + pad, (REAL)r.top + h - pad - rad * 2, rad * 2, rad * 2, 90.f, 90.f);
 	p.CloseFigure();
-	SolidBrush bg(on ? Color(255, 44, 48, 58) : Color(255, 33, 36, 43));
+	SolidBrush bg(on ? kHover : kRaised);
 	g.FillPath(&bg, &p);
 
 	if (usable && on) {
@@ -1968,10 +1865,10 @@ void paintPower(Graphics & g, const RECT & r, bool on, bool usable, const Color 
 
 	const REAL cx = (REAL)r.left + w / 2.f;
 	const REAL cy = (REAL)r.top + h / 2.f + 0.5f;
-	const REAL rr = 7.2f;
-	const Color c = !usable ? Color(255, 96, 100, 112)
+	const REAL rr = ui(7.2f);
+	const Color c = !usable ? blend(kCtrlEdge,kTextDim,48)
 	               : (on ? col : Color(255, 128, 134, 148));
-	Pen pen(c, 1.9f);
+	Pen pen(c, ui(1.9f));
 	pen.SetLineCap(LineCapRound, LineCapRound, DashCapFlat);
 
 	// 300 degrees starting at 300, which leaves the gap centred on 270 - straight up in
@@ -2014,7 +1911,7 @@ void layoutChildren(App & a) {
 	auto placeBtn = [&](HWND h, const RECT & r) {
 		if (!h) return;
 		SetWindowPos(h, nullptr, (int)r.left, (int)r.top,
-		             (int)(r.right - r.left), kHeaderBtnH, SWP_NOZORDER);
+		             (int)(r.right - r.left), (int)(r.bottom - r.top), SWP_NOZORDER);
 	};
 	placeBtn(a.btnSave,   hg.btn[0]);
 	placeBtn(a.btnSaveAs, hg.btn[1]);
@@ -2175,21 +2072,28 @@ void logLayout(App & a) {
 //! WM_CTLCOLORBTN - and that class brush is the system button face, i.e. white on this
 //! window. That is the white outline the three header buttons showed: not the icon
 //! painter, the theme's frame around it.
+// Use the stock DC brush for native children. Its colour is set on the
+// caller's DC, so changing themes never leaves a stale cached HBRUSH.
+HBRUSH controlBackground(HDC dc, Color bg, Color fg) {
+	SetTextColor(dc,fg.ToCOLORREF());
+	SetBkColor(dc,bg.ToCOLORREF());
+	SetDCBrushColor(dc,bg.ToCOLORREF());
+	return (HBRUSH)GetStockObject(DC_BRUSH);
+}
+
 HBRUSH onCtlColorBtn(HDC hdc) {
 	SetBkMode(hdc, TRANSPARENT);
-	SetTextColor(hdc, RGB(214, 218, 226));
-	static HBRUSH br = CreateSolidBrush(RGB(28, 30, 36));
-	if (hdc) SetBkColor(hdc, RGB(28, 30, 36));
-	return br;
+	return controlBackground(hdc,kPanelBg,kText);
 }
 
 // ===========================================================================
 // Hit testing
 // ===========================================================================
 int hitTestNode(App & a, const Layout & L, POINT pt) {
+	if (insideRect(islandPaintBounds(a),pt)) return -1;
 	const State & s = a.model.state();
 	int best = -1;
-	long bestD = (long)kNodeHitR * kNodeHitR;
+	long bestD = (long)uiPx(kNodeHitR) * uiPx(kNodeHitR);
 	const int n = livePoints(s);
 	for (int b = 0; b < n; ++b) {
 		// A switched-off band is still a band. It keeps its place on the curve, it is
@@ -2210,10 +2114,16 @@ int hitTestNode(App & a, const Layout & L, POINT pt) {
 //! Tested BEFORE the node, and skipped while the range is ~0, because at zero range the
 //! handle and the node are the same spot: the node has to win there or a band with no
 //! dynamics would become impossible to move.
+double rangeHandleX(double x, const RECT &graph) {
+	const float offset = ui(18);
+	return x + offset > graph.right ? x-offset : x+offset;
+}
+
 int hitTestRangeHandle(App & a, const Layout & L, POINT pt) {
+	if (insideRect(islandPaintBounds(a),pt)) return -1;
 	const State & s = a.model.state();
 	int best = -1;
-	long bestD = (long)kNodeHitR * kNodeHitR;
+	long bestD = (long)uiPx(kNodeHitR) * uiPx(kNodeHitR);
 	const int n = livePoints(s);
 	for (int b = 0; b < n; ++b) {
 		const Band & bd = s.bands[b];
@@ -2221,7 +2131,7 @@ int hitTestRangeHandle(App & a, const Layout & L, POINT pt) {
 		// No "skip when the range is tiny" any more: with the handle offset 16 px to the
 		// right it is a separate target even at range 0, and skipping it was half of why a
 		// freshly-enabled dynamic band could not be shaped.
-		const double x = freqToX(clampf(bd.freq, (float)kFMin, (float)kFMax), L.graph) + 16.0;
+		const double x = rangeHandleX(freqToX(clampf(bd.freq, (float)kFMin, (float)kFMax), L.graph), L.graph);
 		const double yDb = clampf((float)(bd.gainDb + bd.dynRangeDb), (float)-kDbRange, (float)kDbRange);
 		const double y = dbToY(yDb, L.graph);
 		const long dx = (long)(pt.x - x), dy = (long)(pt.y - y);
@@ -2231,81 +2141,19 @@ int hitTestRangeHandle(App & a, const Layout & L, POINT pt) {
 	return best;
 }
 
-struct KnobGeom { RECT box; int cxc; int cyc; int radius; };
+struct KnobGeom { RECT box, value; int cxc, cyc, radius; };
 
-void knobGeometry(const Layout & L, int index, KnobGeom & out) {
-	// No island, no knobs. `L.panel` is the island's rectangle, so an empty one means
-	// the plate is not on screen - dismissed by the user, or hidden by the immersive and
-	// minimal views. Without this the arithmetic below still produced three boxes at the
-	// window's top-left corner (a zero-width panel clamps to the 60 px minimum), and
-	// every hit test that asks for knob geometry found them there: in the immersive view
-	// a click on empty plot grabbed the FREQ/GAIN/Q of the selected band and dragged it,
-	// and in the minimal view the last twelve rows of the control bar did the same.
-	// Empty boxes make hitTestKnob answer -1 for every point, which is the only answer
-	// that is true for a control that is not drawn.
-	if (L.panel.right <= L.panel.left || L.panel.bottom <= L.panel.top) {
-		out.box = RECT{ 0, 0, 0, 0 };
-		out.radius = 0;
-		out.cxc = out.cyc = 0;
-		return;
-	}
-
-	// One row: the three knobs share the island's width below the control row.
-	//
-	// This used to be a two-column panel - a left block of controls and a knob
-	// column centred in whatever width was left. The island has one column, so the
-	// centring is across its own width and the knob row starts below the dropdowns.
-	const int padX = 8;
-	const int avail = std::max<int>(60, (int)(L.panel.right - L.panel.left - 2 * padX));
-	int each = avail / kKnobCount;
-	if (each > kKnobColMaxW) each = kKnobColMaxW;
-	const int groupW = each * kKnobCount;
-	const int groupLeft = L.panel.left + padX + (avail - groupW) / 2;
-
-	// A knob column is three stacked zones, and they have to be laid out as
-	// three rather than as one box with text dropped into it.
-	//
-	// The original computed a single box and then drew the label at
-	// box.bottom - 14 and the value at cyc + 4. With a 74 px panel those landed
-	// at panel.top+57 and panel.top+41..58: the label was printed on top of the
-	// number it was labelling, and both sat under the bottom edge of the ring.
-	// On screen that read as three knobs that were simply too small, which is
-	// why the temptation is to shrink the font - but no font size fixes two
-	// rectangles being in the same place.
-	// The control row owns the top of the island; the knobs get the rest.
-	const int padTop = kIslandControlH;
-	const int padBot = 6;
-	const int labelH = 14;
-
-	// The three knobs keep the whole knob area; the dynamic controls are sliders drawn by
-	// drawDynStrip into the strip the plate grows by kDynPanelH (see islandGrowTick).
-	const int h = kIslandH - padTop - padBot;
-
-	out.box.left   = groupLeft + each * index;
-	out.box.right  = out.box.left + each;
-	out.box.top    = L.panel.top + padTop;
-	out.box.bottom = out.box.top + h;
-
-	// Ring first, then the label; the value is drawn inside the ring and needs
-	// no space of its own.
-	const int ringSpace = h - labelH - 2;
-	int radius = std::min(ringSpace / 2, each / 2 - 6);
-	if (radius > 34) radius = 34;   // past this the knobs look like dials on a safe
-	if (radius < 10) radius = 10;
-	out.radius = radius;
-
-	// Ring and label are ONE group, and the group is centred in the column box.
-	//
-	// They used to hang from the box's top edge, which was invisible for as long
-	// as padTop reserved 24 px for the band-info line above them. With that
-	// reservation gone the ring snapped to the panel's top edge and the label was
-	// left stranded at the bottom - two anchors for one object, which is why they
-	// came apart the moment the box grew.
-	const int groupH = radius * 2 + 1 + labelH;
-	const int groupTop = out.box.top + std::max<int>(0, (h - groupH) / 2);
-
-	out.cxc = (out.box.left + out.box.right) / 2;
-	out.cyc = groupTop + radius + 1;
+void knobGeometry(const Layout &L, int index, KnobGeom &out) {
+	out = {};
+	if (IsRectEmpty(&L.panel)) return;
+	const int x = (kIslandW - kKnobColMaxW * kKnobCount) / 2 + index * kKnobColMaxW;
+	out.box = uiRect({x, kIslandControlH, x + kKnobColMaxW, kIslandH - 6});
+	out.value = uiRect({x + 10, kIslandH - 34, x + kKnobColMaxW - 10, kIslandH - 8});
+	OffsetRect(&out.box, L.panel.left, L.panel.top);
+	OffsetRect(&out.value, L.panel.left, L.panel.top);
+	out.cxc = L.panel.left + uiPx(x + kKnobColMaxW / 2);
+	out.cyc = L.panel.top + uiPx(79);
+	out.radius = uiPx(26);
 }
 
 //! Records the knob row's real geometry and the gap between neighbours.
@@ -2332,12 +2180,11 @@ void logKnobs(const Layout & L) {
 	}
 }
 
-int hitTestKnob(const Layout & L, POINT pt) {
+int hitTestKnob(const Layout & L, POINT pt, bool valueOnly=false) {
 	for (int i = 0; i < kKnobCount; ++i) {
 		KnobGeom k;
 		knobGeometry(L, i, k);
-		if (pt.x >= k.box.left && pt.x < k.box.right && pt.y >= k.box.top && pt.y < k.box.bottom)
-			return i;
+		if (PtInRect(valueOnly ? &k.value : &k.box,pt)) return i;
 	}
 	return -1;
 }
@@ -2360,10 +2207,11 @@ int hitTestKnob(const Layout & L, POINT pt) {
 //! is comfortable without the track itself looking heavy.
 RECT outSliderHit(const Layout & L) {
 	RECT r;
-	r.left   = L.graph.right + 2;
-	r.right  = L.graph.right + kOutSliderW;
-	r.top    = L.graph.top;              // the graph's own extent: the track is
-	r.bottom = L.graph.bottom;           // exactly as tall as the curve beside it
+	// Keep the OUTPUT caption clear of the rightmost 20k tick.
+	r.left   = L.graph.right + uiPx(10);
+	r.right  = L.graph.right + uiPx(kOutSliderW+8);
+	r.top    = L.graph.top;
+	r.bottom = L.graph.bottom;
 	return r;
 }
 
@@ -2371,10 +2219,10 @@ RECT outSliderHit(const Layout & L) {
 RECT outSliderTrack(const Layout & L) {
 	RECT r = outSliderHit(L);
 	const int cx = (r.left + r.right) / 2;
-	r.left  = cx - 5;
-	r.right = cx + 5;
-	r.top    += 10;                      // clear of the handle at the top stop
-	r.bottom -= 10;
+	r.left  = cx - uiPx(5);
+	r.right = cx + uiPx(5);
+	r.top    += uiPx(10);                      // clear of the handle at the top stop
+	r.bottom -= uiPx(10);
 	return r;
 }
 
@@ -2388,62 +2236,59 @@ int outSliderHandleY(const Layout & L, double db) {
 // ===========================================================================
 // Drawing
 // ===========================================================================
-void drawKnob(Graphics & g, const KnobGeom & k, float norm, const Color & col,
-              const wchar_t * label, const wchar_t * value, bool active, bool enabled = true) {
-	const float startA = 135.f, sweepA = 270.f;
-	if (norm < 0.0f) norm = 0.0f;
-	if (norm > 1.0f) norm = 1.0f;
-	const float shown = std::max(norm, 0.002f);
-	const RectF ring((REAL)(k.cxc - k.radius), (REAL)(k.cyc - k.radius),
-	                 (REAL)(k.radius * 2), (REAL)(k.radius * 2));
+void drawKnob(Graphics &g, const KnobGeom &k, float norm, const Color &col,
+              const wchar_t *label, const wchar_t *value, bool active, bool bipolar, bool invalid) {
+	const REAL cx = (REAL)k.cxc, cy = (REAL)k.cyc, r = (REAL)k.radius;
+	const REAL start = 135, sweep = 270;
+	const REAL angle = start + sweep * clampf(norm, 0.f, 1.f);
+	const REAL origin = bipolar ? 270.f : start;
+	auto circle = [&](REAL radius) { return RectF(cx-radius,cy-radius,2*radius,2*radius); };
+	auto radial = [&](Pen &pen, REAL deg, REAL from, REAL to) {
+		const REAL a = deg * 0.01745329252f, dx = std::cos(a), dy = std::sin(a);
+		g.DrawLine(&pen,cx+dx*from,cy+dy*from,cx+dx*to,cy+dy*to);
+	};
 
-	SolidBrush bg(Color(255, 34, 37, 44));
-	g.FillEllipse(&bg, ring);
-	Pen edge(active ? col : Color(255, 56, 60, 70), active ? 2.0f : 1.0f);
-	g.DrawEllipse(&edge, ring);
+	// Graduations sit outside the travel. The gain arc begins at unity.
+	Pen tick(blend(kCtrlEdge,kTextDim,56),ui(1.2f)), zero(kText,ui(1.6f));
+	for (int i=0; i<=12; ++i) {
+		const bool major = i%3 == 0;
+		radial(i==6 && bipolar ? zero : tick, start + sweep*i/12, r+ui(3), r+ui(major ? 6.f : 4.f));
+	}
+	Pen track(blend(kCtrlEdge,kTextDim,20),ui(3)), arc(col,ui(active ? 3.6f : 3.f));
+	track.SetLineCap(LineCapRound,LineCapRound,DashCapFlat);
+	arc.SetLineCap(LineCapRound,LineCapRound,DashCapFlat);
+	g.DrawArc(&track,circle(r),start,sweep);
+	if (std::abs(angle-origin) > 0.05f) g.DrawArc(&arc,circle(r),origin,angle-origin);
 
-	{
-		Pen track(Color(255, 48, 52, 62), 3.0f);
-		g.DrawArc(&track, RectF(ring.X + 3, ring.Y + 3, ring.Width - 6, ring.Height - 6), startA, sweepA);
-		if (enabled) {
-			Pen val(col, 3.0f);
-			val.SetStartCap(LineCapRound);
-			val.SetEndCap(LineCapRound);
-			g.DrawArc(&val, RectF(ring.X + 3, ring.Y + 3, ring.Width - 6, ring.Height - 6), startA, sweepA * shown);
-		}
-	}
-	// The pointer is the knob's current value. With no band selected there is no
-	// value, so there is no pointer either - a dot parked at 12 o'clock would be
-	// claiming a reading.
-	if (enabled) {
-		const double a = (startA + sweepA * norm) * 3.14159265358979323846 / 180.0;
-		Pen p(col, 2.0f);
-		p.SetStartCap(LineCapRound);
-		g.DrawLine(&p,
-			(REAL)(k.cxc + std::cos(a) * (k.radius - 9)), (REAL)(k.cyc + std::sin(a) * (k.radius - 9)),
-			(REAL)(k.cxc + std::cos(a) * (k.radius - 2)), (REAL)(k.cyc + std::sin(a) * (k.radius - 2)));
-	}
+	// Recessed graphite cap, narrow highlight on the upper rim and a flush index.
+	SolidBrush recess(blend(kGraphBg,rgb(0x000000),30));
+	g.FillEllipse(&recess,circle(r-ui(2)));
+	const RectF face = circle(r-ui(5));
+	LinearGradientBrush bevel(face, blend(kTextDim,current.capTop,38), current.capBottom, 90.f);
+	g.FillEllipse(&bevel,face);
+	LinearGradientBrush cap(face, active ? blend(current.capTop,kText,13) : current.capTop,
+	                        current.capBottom, 82.f);
+	g.FillEllipse(&cap,circle(r-ui(6.3f)));
+	Pen index(Color(255,244,247,255),ui(2.6f));
+	index.SetLineCap(LineCapRound,LineCapRound,DashCapFlat);
+	radial(index,angle,ui(10),r-ui(7));
 
 	FontFamily ff(L"Segoe UI");
-	Font fLabel(&ff, 10.0f, FontStyleRegular, UnitPixel);
-	Font fValue(&ff, 14.0f, FontStyleBold, UnitPixel);
-	StringFormat sf;
-	sf.SetAlignment(StringAlignmentCenter);
-
-	SolidBrush tb(kTextDim);
-	// Directly under the ring, which is where the group's centring put it - see
-	// knobGeometry. Anchoring this to box.bottom instead is what let the label and
-	// the ring drift apart the moment the box grew.
-	RectF rl((REAL)k.box.left, (REAL)(k.cyc + k.radius + 1), (REAL)(k.box.right - k.box.left), 14.f);
-	g.DrawString(label, -1, &fLabel, rl, &sf, &tb);
-
-	SolidBrush vb(enabled ? kText : kTextDim);
-	// Centred in the ring, not near its bottom. The value arc sweeps 270 degrees,
-	// so the gap at the bottom is only about 2*r*sin(45) wide - roughly 48 px at
-	// r=34 - and "5.01 kHz" is wider than that, so anywhere lower in the ring
-	// puts the number straight through the arc.
-	RectF rv((REAL)k.box.left, (REAL)(k.cyc - 9), (REAL)(k.box.right - k.box.left), 18.f);
-	g.DrawString(value, -1, &fValue, rv, &sf, &vb);
+	Font title(&ff,ui(10.5f),FontStyleBold,UnitPixel), number(&ff,ui(14),FontStyleBold,UnitPixel);
+	StringFormat center;
+	center.SetAlignment(StringAlignmentCenter);
+	center.SetLineAlignment(StringAlignmentCenter);
+	center.SetFormatFlags(StringFormatFlagsNoWrap);
+	SolidBrush caption(active ? col : blend(kTextDim,kText,30));
+	const RECT &v = k.value;
+	const RectF field((REAL)v.left,(REAL)v.top,(REAL)(v.right-v.left-1),(REAL)(v.bottom-v.top-1));
+	g.DrawString(label,-1,&title,RectF(field.X,field.Y-ui(19),field.Width,ui(17)),&center,&caption);
+	SolidBrush well(active ? kRaised : kCtrlBg);
+	Pen edge(invalid ? kLiveOff : active ? col : blend(kCtrlEdge,kTextDim,13), active ? ui(1.4f) : 1.f);
+	g.FillRectangle(&well,field);
+	g.DrawRectangle(&edge,field);
+	SolidBrush ink(blend(kText,rgb(0xFFFFFF),55));
+	g.DrawString(value,-1,&number,field,&center,&ink);
 }
 
 //! The radius a marker is drawn at. Selected and hovered points are one step bigger, so the
@@ -2457,7 +2302,7 @@ float nodeRadius(const App & a, int index) {
 	const State & s = a.model.state();
 	const bool active = (index == s.activeBand);
 	const bool hovered = (index == a.hoverBand);
-	return (float)(active ? kNodeR + 2 : (hovered ? kNodeR + 1 : kNodeR));
+	return ui((float)(active ? kNodeR + 2 : (hovered ? kNodeR + 1 : kNodeR)));
 }
 
 // Forward: the live pass restores its own footprint with the analyser's per-pixel rule,
@@ -2465,8 +2310,7 @@ float nodeRadius(const App & a, int index) {
 static void paintAnalyserColumn(uint32_t * frame, int stridePx,
                                 const uint32_t * cache, const uint32_t * curve,
                                 const AnalyserInk & ink, const RECT & gr,
-                                int x, int r0, int r1, bool inPlot,
-                                double fillTop, double holdLo, double holdHi);
+                                int x, int r0, int r1, const AnalyserCols *cols);
 static void paintAnalyserFull(App & a, const Layout & L, const AnalyserCols & cols, const RECT & area);
 
 void drawGraph(Graphics & g, App & a, const Layout & L, bool backdrop = true, bool curves = true, bool liveOnly = false, int liveX0 = -1, int liveX1 = -1) {
@@ -2483,7 +2327,7 @@ void drawGraph(Graphics & g, App & a, const Layout & L, bool backdrop = true, bo
 	// tick, and a GDI+ Font per unused object was being built thirty times a second.
 	Pen minor(kGridMinor, 1.0f), major(kGridMajor, 1.0f);
 	FontFamily ff(L"Segoe UI");
-	Font fSmall(&ff, 10.0f, FontStyleRegular, UnitPixel);
+	Font fSmall(&ff, ui(10.0f), FontStyleRegular, UnitPixel);
 	SolidBrush dimBrush(kTextDim);
 	SolidBrush bg(kGraphBg);
 	g.FillRectangle(&bg, (INT)gr.left, (INT)gr.top, (INT)gw, (INT)gh);
@@ -2492,35 +2336,15 @@ void drawGraph(Graphics & g, App & a, const Layout & L, bool backdrop = true, bo
 		const double x = freqToX(kTicks[i].f, gr);
 		g.DrawLine(kTicks[i].major ? &major : &minor, (REAL)x, (REAL)gr.top, (REAL)x, (REAL)gr.bottom);
 		if (kTicks[i].label) {
-			// Keep the label inside the plot's own footprint.
-			//
-			// The rect is centred on the tick, and the last tick is the graph's
-			// right edge - so a 44 px rect centred there hung 22 px into the
-			// output slider's column and "20k" ran into "OUTPUT". The half that
-			// is not fixable by layout is fixed by not letting the text leave the
-			// plot it labels.
-			REAL lx = (REAL)x - 22;
-			if (lx + 44.f > (REAL)gr.right) lx = (REAL)gr.right - 44.f;
-			if (lx < (REAL)gr.left) lx = (REAL)gr.left;
-			RectF r(lx, (REAL)(gr.bottom + 3), 44.f, 14.f);
+			// In the bass range the warped axis puts 20 and 50 Hz close
+			// together. Centre the end labels on the actual edge ticks.
+			RectF r((REAL)x-ui(20), (REAL)gr.bottom+ui(5), ui(40), ui(15));
 			StringFormat sf; sf.SetAlignment(StringAlignmentCenter);
 			g.DrawString(pfc::stringcvt::string_wide_from_utf8(kTicks[i].label), -1, &fSmall, r, &sf, &dimBrush);
 		}
 	}
-	// The dB grid follows kDbRange rather than a fixed 12.
-	//
-	// The range was widened to +/-20 at the user's request and this loop was left
-	// at +/-12, so the top and bottom eighth of the plot had no gridline and no
-	// number: the curve could be dragged to a gain the axis did not describe.
-	//
-	// The step is 4 dB, not the usual 3, for one reason: the top of the range has
-	// to be a labelled gridline. A 3 dB step ends at 18, so a band dragged to its
-	// maximum (+20) sat above the highest number, pinned against the frame, and
-	// read as "it stops at 18" - which is a real report from the listener, not a
-	// hypothetical. 4 dB lands exactly on +/-20 (five steps) and still gives
-	// eleven gridlines over the 40 dB. The step is derived from kDbRange so this
-	// cannot drift apart from the range again.
-	const int step = 4;
+	// Keep both end labels even on the shortest plot.
+	const int step = gh < uiPx(220) ? 10 : gh < uiPx(275) ? 5 : 4;
 	for (int db = -(int)kDbRange; db <= (int)kDbRange; db += step) {
 		const double y = dbToY(db, gr);
 		g.DrawLine(db == 0 ? &major : &minor, (REAL)gr.left, (REAL)y, (REAL)gr.right, (REAL)y);
@@ -2528,8 +2352,8 @@ void drawGraph(Graphics & g, App & a, const Layout & L, bool backdrop = true, bo
 		// Labels sit above their line, except on the topmost line: there is no
 		// room above it, so the box would land outside the plot. That line is
 		// labelled now (+20) instead of being the unnumbered gap it used to be.
-		const REAL labTop = (db == (int)kDbRange) ? (REAL)y + 1 : (REAL)y - 14;
-		RectF r((REAL)gr.left + 3, labTop, 34.f, 13.f);
+		const REAL labTop = (db == (int)kDbRange) ? (REAL)y + 1 : (REAL)y - ui(13);
+		RectF r((REAL)gr.left + 3, labTop, ui(34), ui(14));
 		g.DrawString(pfc::stringcvt::string_wide_from_utf8(lab), -1, &fSmall, r, &fmtDefault(), &dimBrush);
 	}
 
@@ -2706,7 +2530,7 @@ void drawGraph(Graphics & g, App & a, const Layout & L, bool backdrop = true, bo
 				// every hit test - which is how this was reported.
 				const double nodeX = freqToX(clampf(bd.freq, (float)kFMin, (float)kFMax), gr);
 				const double nodeY = dbToY(clampf(bd.gainDb, (float)-kDbRange, (float)kDbRange), gr);
-				const double hx = nodeX + 16.0;
+				const double hx = rangeHandleX(nodeX,gr);
 				const double hDb = clampf((float)(bd.gainDb + bd.dynRangeDb), (float)-kDbRange, (float)kDbRange);
 				const double hy = dbToY(hDb, gr);
 				{
@@ -2717,10 +2541,10 @@ void drawGraph(Graphics & g, App & a, const Layout & L, bool backdrop = true, bo
 					g.DrawLine(&link, (REAL)nodeX, (REAL)nodeY, (REAL)hx, (REAL)hy);
 				}
 				PointF dia[4] = {
-					PointF((REAL)hx, (REAL)(hy - 7.0)),
-					PointF((REAL)(hx + 7.0), (REAL)hy),
-					PointF((REAL)hx, (REAL)(hy + 7.0)),
-					PointF((REAL)(hx - 7.0), (REAL)hy)
+					PointF((REAL)hx, (REAL)(hy - ui(7))),
+					PointF((REAL)(hx + ui(7)), (REAL)hy),
+					PointF((REAL)hx, (REAL)(hy + ui(7))),
+					PointF((REAL)(hx - ui(7)), (REAL)hy)
 				};
 				GraphicsPath handle;
 				handle.AddPolygon(dia, 4);
@@ -2830,10 +2654,7 @@ void drawGraph(Graphics & g, App & a, const Layout & L, bool backdrop = true, bo
 						if (xi < 0 || xi >= a.patchCols.gw) continue;
 						const int y = (int)std::floor(pts[k].Y);
 						paintAnalyserColumn(frame, stride, cache, curve, a.ink, gr, x,
-						                    y - 4, y + 5, true,
-						                    a.patchCols.fillTop[(size_t)xi],
-						                    a.patchCols.holdLo[(size_t)xi],
-						                    a.patchCols.holdHi[(size_t)xi]);
+						                    y - 4, y + 5, &a.patchCols);
 					}
 				}
 				Pen p(kAccent, 2.6f);
@@ -2870,7 +2691,7 @@ void drawNodes(Graphics & g, App & a, const Layout & L) {
 	if (n <= 0) return;
 
 	FontFamily ffNode(L"Segoe UI");
-	Font fNode(&ffNode, 10.0f, FontStyleBold, UnitPixel);
+	Font fNode(&ffNode, ui(10.0f), FontStyleBold, UnitPixel);
 	StringFormat sfC;
 	sfC.SetAlignment(StringAlignmentCenter);
 	sfC.SetLineAlignment(StringAlignmentCenter);
@@ -2898,8 +2719,8 @@ void drawNodes(Graphics & g, App & a, const Layout & L) {
 			g.DrawEllipse(&ring, (REAL)x-r-3, (REAL)y-r-3, 2*r+6, 2*r+6);
 		}
 		pfc::string8 num; num << (b + 1);
-		SolidBrush tb(Color(255, 16, 17, 21));
-		RectF rt((REAL)(x - 10), (REAL)(y - 8), 20.f, 16.f);
+		SolidBrush tb(kGraphBg);
+		RectF rt((REAL)x - ui(13), (REAL)y - ui(9), ui(26), ui(18));
 		g.DrawString(pfc::stringcvt::string_wide_from_utf8(num), -1, &fNode, rt, &sfC, &tb);
 
 		// The rectangle this marker can touch: the disc, its 1.6 px outline, the glow (r + 5)
@@ -2923,7 +2744,7 @@ void drawNodes(Graphics & g, App & a, const Layout & L) {
 void drawEmptyHint(Graphics & g, App & a, const Layout & L) {
 	if (livePoints(a.model.state()) != 0) return;
 	FontFamily ff(L"Segoe UI");
-	Font f(&ff, 12.0f, FontStyleRegular, UnitPixel);
+	Font f(&ff, ui(12.0f), FontStyleRegular, UnitPixel);
 	SolidBrush dim(kTextDim);
 	StringFormat sf;
 	sf.SetAlignment(StringAlignmentCenter);
@@ -2947,9 +2768,9 @@ void drawEmptyHint(Graphics & g, App & a, const Layout & L) {
 	p.AddArc(plate.X + plate.Width - rad * 2, plate.Y + plate.Height - rad * 2, rad * 2, rad * 2, 0.f, 90.f);
 	p.AddArc(plate.X, plate.Y + plate.Height - rad * 2, rad * 2, rad * 2, 90.f, 90.f);
 	p.CloseFigure();
-	SolidBrush back(Color(232, 22, 24, 30));
+	SolidBrush back(translucent(kBg,232));
 	g.FillPath(&back, &p);
-	Pen rim(Color(255, 44, 47, 56), 1.0f);
+	Pen rim(kPanelEdge, 1.0f);
 	g.DrawPath(&rim, &p);
 	g.DrawString(msg, -1, &f, plate, &sf, &dim);
 }
@@ -2975,7 +2796,7 @@ void drawEmptyHint(Graphics & g, App & a, const Layout & L) {
 
 //! One column of the wing, WING-LOCAL. Four equal columns of kDynColW px, after a 4 px inset.
 RECT dynSliderCol(int index) {
-	return RECT{ 4 + index * kDynColW, kDynStripTop, 4 + (index + 1) * kDynColW, kIslandH - 4 };
+	return uiRect({4 + index * kDynColW, kDynStripTop, 4 + (index + 1) * kDynColW, kIslandH - 4});
 }
 
 //! The track inside a column: a thin vertical bar the pointer can actually hit.
@@ -2987,7 +2808,7 @@ RECT dynSliderCol(int index) {
 RECT dynSliderTrack(int index) {
 	const RECT c = dynSliderCol(index);
 	const int cx = (c.left + c.right) / 2;
-	return RECT{ cx - 7, c.top + 12, cx + 7, c.bottom - 22 };
+	return RECT{ cx - uiPx(7), c.top + uiPx(14), cx + uiPx(7), c.bottom - uiPx(22) };
 }
 
 //! Value of slider `index` in 0..1 (0 = bottom, 1 = top of the travel). Shared by painter
@@ -3041,7 +2862,7 @@ int dynLevelY(const RECT & track, double db) {
 //! Which slider a client point is over, or -1. The whole column is the target, not the
 //! 12 px bar: a slider you have to aim at is worse than the knob it replaced.
 int dynSliderHit(const RECT & island, POINT pt) {
-	if (island.right <= island.left) return -1;
+	if (!PtInRect(&island,pt)) return -1;
 	const POINT ip{ pt.x - island.left, pt.y - island.top };
 	for (int i = 0; i < kDynKnobCount; ++i) {
 		const RECT c = dynSliderCol(i);
@@ -3084,14 +2905,14 @@ static void paintDynBars(Graphics & g, App & a, int bandIndex, const Band & b,
 	// The left margin is 6 px and the widest element here is the handle, which reaches
 	// col.left+18: 6 + 11 leaves a pixel of air, so the bars never touch the handle even when
 	// the threshold is at the top of its travel.
-	const int barW = 8;
-	const int overlap = 3;
+	const int barW = uiPx(8);
+	const int overlap = uiPx(3);
 	const int totalW = barW + overlap;
-	const int xL = (int)col.left + 6;
+	const int xL = (int)col.left + uiPx(6);
 	// One visible trough for the pair, plus a hairline: an unfilled bar has to read as
 	// "bottom of the scale", not as empty panel.
-	SolidBrush trough(Color(255, 20, 23, 28));
-	Pen troughEdge(Color(255, 52, 56, 66), 1.0f);
+	SolidBrush trough(kCtrlBg);
+	Pen troughEdge(kCtrlEdge, 1.0f);
 	g.FillRectangle(&trough, (REAL)(xL - 1), (REAL)t.top, (REAL)(totalW + 2), (REAL)(t.bottom - t.top));
 	g.DrawRectangle(&troughEdge, xL - 1, (int)t.top, totalW + 1, (int)(t.bottom - t.top) - 1);
 
@@ -3140,8 +2961,8 @@ static void paintDynThrLabel(Graphics & g, App & a, int bandIndex,
 	StringFormat sfC;
 	sfC.SetAlignment(StringAlignmentCenter);
 	sfC.SetLineAlignment(StringAlignmentCenter);
-	const RectF rl((REAL)col.left, (REAL)(t.bottom + 2), (REAL)(col.right - col.left), 14.f);
-	const SolidBrush lcol(Color(255, 150, 156, 168));
+	const RectF rl((REAL)col.left, (REAL)(t.bottom + uiPx(2)), (REAL)(col.right - col.left), ui(16));
+	const SolidBrush lcol(kTextDim);
 	g.DrawString(label, -1, &fLabel, rl, &sfC, &lcol);
 }
 
@@ -3157,25 +2978,24 @@ void drawDynStrip(Graphics & g, App & a, int bandIndex, int wingW) {
 	const Color c = bandColor(bandIndex);
 
 	FontFamily ff(L"Segoe UI");
-	Font fLabel(&ff, 10.0f, FontStyleRegular, UnitPixel);
-	Font fValue(&ff, 11.0f, FontStyleBold, UnitPixel);
+	Font fLabel(&ff, ui(10.0f), FontStyleRegular, UnitPixel);
+	Font fValue(&ff, ui(11.0f), FontStyleBold, UnitPixel);
 	StringFormat sfC;
 	sfC.SetAlignment(StringAlignmentCenter);
 	sfC.SetLineAlignment(StringAlignmentCenter);
 
 	// A hairline that says the strip is a separate section, the same way EQuart separates
 	// its modifier rows from the band controls.
-	Pen divider(Color(60, 150, 156, 168), 1.0f);
-	g.DrawLine(&divider, 6.0f, 4.0f, (REAL)(wingW - 6), 4.0f);
+	Pen divider(translucent(kTextDim,60), 1.0f);
+	g.DrawLine(&divider, ui(6), ui(21), (REAL)(wingW - uiPx(6)), ui(21));
 
-	for (int k = 0; k < kDynKnobCount; ++k) {
-		const int i = kKnobThreshold + k;   // the slider constants, not the loop index
-		const RECT t = dynSliderTrack(k);
-		const RECT col = dynSliderCol(k);
+	for (int i = 0; i < kDynKnobCount; ++i) {
+		const RECT t = dynSliderTrack(i);
+		const RECT col = dynSliderCol(i);
 		const float n = dynSliderNorm(b, i);
 
 		// groove and the filled part below the handle
-		SolidBrush groove(Color(255, 30, 33, 40));
+		SolidBrush groove(kRaised);
 		g.FillRectangle(&groove, (INT)t.left, (INT)t.top, (INT)(t.right - t.left), (INT)(t.bottom - t.top));
 		const int handleY = t.bottom - (int)std::lround(n * (t.bottom - t.top));
 		// Every column fills below its handle, THRESHOLD included - it was briefly left empty
@@ -3185,11 +3005,11 @@ void drawDynStrip(Graphics & g, App & a, int bandIndex, int wingW) {
 		// the level bar beside it at full.
 		SolidBrush filled(Color(200, c.GetR(), c.GetG(), c.GetB()));
 		g.FillRectangle(&filled, (INT)t.left, handleY, (INT)(t.right - t.left), (INT)(t.bottom - handleY));
-		Pen edge(Color(255, 44, 47, 56), 1.0f);
+		Pen edge(kPanelEdge, 1.0f);
 		g.DrawRectangle(&edge, (INT)t.left, (INT)t.top, (INT)(t.right - t.left - 1), (INT)(t.bottom - t.top - 1));
 		// The handle: a wide bar, so its position is readable at a glance.
-		SolidBrush hb(Color(255, 246, 232, 196));
-		g.FillRectangle(&hb, (REAL)(t.left - 4), (REAL)(handleY - 2), (REAL)(t.right - t.left + 8), 5.0f);
+		SolidBrush hb(blend(kText,kAccent,25));
+		g.FillRectangle(&hb, (REAL)(t.left - uiPx(4)), (REAL)(handleY - uiPx(2)), (REAL)(t.right - t.left + uiPx(8)), ui(5));
 
 		// THR carries two readings on the threshold's own scale, and both of them move with
 		// the music - see paintDynBars, which is the one implementation of them, shared by
@@ -3211,8 +3031,8 @@ void drawDynStrip(Graphics & g, App & a, int bandIndex, int wingW) {
 		case kKnobRelease:   std::swprintf(value, 32, L"%.0fms", (double)b.dynRelMs); std::swprintf(label, 24, L"REL"); break;
 		default: break;
 		}
-		const RectF rv((REAL)col.left, (REAL)(t.top - 15), (REAL)(col.right - col.left), 14.f);
-		const SolidBrush vcol(Color(255, 226, 214, 190));
+		const RectF rv((REAL)col.left, (REAL)(t.top - uiPx(18)), (REAL)(col.right - col.left), ui(16));
+		const SolidBrush vcol(blend(kText,kAccent,18));
 		g.DrawString(value, -1, &fValue, rv, &sfC, &vcol);
 		if (i == kKnobThreshold) {
 			// Deliberately nothing: the caption under this column is live text ("THR -4.3"),
@@ -3221,8 +3041,8 @@ void drawDynStrip(Graphics & g, App & a, int bandIndex, int wingW) {
 			// measured as ninety pixels that differ from a single pass. The overlay is the
 			// only painter of it (drawDynStripLive).
 		} else {
-			const RectF rl((REAL)col.left, (REAL)(t.bottom + 2), (REAL)(col.right - col.left), 14.f);
-			const SolidBrush lcol(Color(255, 150, 156, 168));
+			const RectF rl((REAL)col.left, (REAL)(t.bottom + uiPx(2)), (REAL)(col.right - col.left), ui(16));
+			const SolidBrush lcol(kTextDim);
 			g.DrawString(label, -1, &fLabel, rl, &sfC, &lcol);
 		}
 	}
@@ -3236,17 +3056,17 @@ void drawDynStrip(Graphics & g, App & a, int bandIndex, int wingW) {
 	{
 		// Same type size as the slider captions below it: a line of smaller type above a row
 		// of numbers reads as a footnote, while this is a reading of the same standing.
-		Font fCap(&ff, 11.0f, FontStyleRegular, UnitPixel);
+		Font fCap(&ff, ui(11.0f), FontStyleRegular, UnitPixel);
 		StringFormat sfL;
 		sfL.SetAlignment(StringAlignmentNear);
 		sfL.SetLineAlignment(StringAlignmentCenter);
-		const SolidBrush capCol(Color(255, 132, 138, 152));
-		RectF rCap(8.f, 3.f, 52.f, 15.f);
+		const SolidBrush capCol(kTextDim);
+		RectF rCap(ui(8), ui(3), ui(52), ui(16));
 		g.DrawString(L"RANGE", -1, &fCap, rCap, &sfL, &capCol);
 		wchar_t rv[24] = L"";
 		std::swprintf(rv, 24, L"%+.1f dB", (double)b.dynRangeDb);
-		const SolidBrush valCol(Color(255, 214, 204, 178));
-		RectF rVal(56.f, 2.f, 78.f, 17.f);
+		const SolidBrush valCol(blend(kText,kAccent,25));
+		RectF rVal(ui(56), ui(2), ui(78), ui(17));
 		g.DrawString(rv, -1, &fValue, rVal, &sfL, &valCol);
 	}
 }
@@ -3257,39 +3077,26 @@ void drawDynStrip(Graphics & g, App & a, int bandIndex, int wingW) {
 //! takes its colour from the state (dim when unavailable, band colour while listening).
 static void drawHeadphones(Graphics & g, const RECT & r, const Color & c) {
 	const REAL cx = (REAL)((r.left + r.right) / 2);
-	const REAL w = 13.0f;
-	const REAL top = (REAL)r.top + 6.0f;
-	Pen pen(c, 1.7f);
+	const REAL w = ui(13);
+	const REAL top = (REAL)r.top + ui(6);
+	Pen pen(c, ui(1.7f));
 	g.DrawArc(&pen, cx - w * 0.5f, top, w, w * 0.85f, 180.0f, 180.0f);
 	SolidBrush cup(c);
-	const REAL cw = 3.0f, ch = 6.0f;
+	const REAL cw = ui(3), ch = ui(6);
 	const REAL ey = top + w * 0.85f - ch * 0.5f;
 	g.FillRectangle(&cup, cx - w * 0.5f - cw * 0.5f, ey, cw, ch);
 	g.FillRectangle(&cup, cx + w * 0.5f - cw * 0.5f, ey, cw, ch);
 }
 
 void drawPanel(Graphics & g, App & a, const Layout & L) {
-	SolidBrush bg(kPanelBg);
+	LinearGradientBrush bg(Point(0,0), Point(0,uiPx(kIslandH)),
+	                       current.plateTop, current.plateBottom);
 	g.FillRectangle(&bg, (INT)L.panel.left, (INT)L.panel.top, (INT)(L.panel.right - L.panel.left), (INT)(L.panel.bottom - L.panel.top));
 	Pen edge(kPanelEdge, 1.0f);
 	g.DrawRectangle(&edge, (INT)L.panel.left, (INT)L.panel.top, (INT)(L.panel.right - L.panel.left - 1), (INT)(L.panel.bottom - L.panel.top - 1));
 
 	const State & s = a.model.state();
 
-	// The three band controls, painted here because none of them is a window any more.
-	//
-	// This is the whole point of the round: a child control inside the island is a
-	// second painter. The island's own paint covers its client area, including the
-	// rectangle of any child it owns, and a child only repaints where IT was
-	// invalidated - so every island repaint (each step of the slide, every commit)
-	// leaves the native controls painted over until Windows gets round to them. That
-	// is the missing-control / white-frame flicker in the screenshots, and no amount of
-	// erase suppression removes it: while two windows own the same pixels, one of them
-	// is always painting after the other.
-	//
-	// Drawn before the early return below so the empty state shows the same fields as
-	// the selected state - blank and dimmed, which is what "no band" looks like
-	// (disabled means "you cannot change this", not "this does not exist").
 	{
 		const bool sel = hasSelection(s);
 		const Band & b = sel ? s.bands[selIndex(s)] : s.bands[0];
@@ -3327,7 +3134,7 @@ void drawPanel(Graphics & g, App & a, const Layout & L) {
 			const bool on = b.dynOn != 0;
 			const SmoothingMode saved = g.GetSmoothingMode();
 			g.SetSmoothingMode(SmoothingModeNone);
-			SolidBrush dynBg(on ? Color(255, 62, 52, 24) : kCtrlBg);
+			SolidBrush dynBg(on ? blend(kCtrlBg,kAccent,19) : kCtrlBg);
 			g.FillRectangle(&dynBg, (INT)d.left, (INT)d.top, (INT)(d.right - d.left), (INT)(d.bottom - d.top));
 			g.SetSmoothingMode(saved);
 			Pen frame(on ? kAccent : kCtrlEdge, 1.0f);
@@ -3336,70 +3143,32 @@ void drawPanel(Graphics & g, App & a, const Layout & L) {
 			StringFormat sf;
 			sf.SetAlignment(StringAlignmentCenter);
 			sf.SetLineAlignment(StringAlignmentCenter);
-			SolidBrush txt(on ? kAccent : (sel ? kTextDim : Color(255, 96, 100, 112)));
-			Font f(&ff, 13.0f, on ? FontStyleBold : FontStyleRegular, UnitPixel);
+			SolidBrush txt(on ? kAccent : (sel ? kTextDim : blend(kCtrlEdge,kTextDim,48)));
+			Font f(&ff, ui(13.0f), on ? FontStyleBold : FontStyleRegular, UnitPixel);
 			g.DrawString(L"DYN", -1, &f, RectF((REAL)d.left, (REAL)d.top, (REAL)(d.right - d.left), (REAL)(d.bottom - d.top)), &sf, &txt);
 		}
 	}
 
-	// The "BAND n  <shape>  slope N dB/oct" line used to occupy the top of the
-	// panel, on a strip reserved for it. Every part of it is now said better
-	// somewhere else: the selected point is drawn with an outline, the shape is
-	// in the dropdown below, and the slope has its own dropdown beside it. A line
-	// that repeats three visible facts is not information - and this file has
-	// already paid for that lesson once, when the preset name in the header
-	// contradicted the one in the panel.
-	//
-	// A flat curve has no points, so there are no parameters to show. The hint
-	// that used to live here moved into the empty graph, which is where the user
-	// is actually looking when there is nothing to select.
-	//
-	// The three rings stay, greyed out with an em dash for a value. Removing them
-	// leaves a 300 px empty rectangle that reads as a rendering failure, and it
-	// contradicts the rule the slope dropdown follows two functions up: disabled
-	// means "you cannot change this", not "this does not exist". FREQ/GAIN/Q are
-	// always what a band has; there simply is no band yet.
-	if (!hasSelection(s)) {
-		KnobGeom e0, e1, e2;
-		knobGeometry(L, 0, e0);
-		knobGeometry(L, 1, e1);
-		knobGeometry(L, 2, e2);
-		const Color dull(255, 74, 79, 92);
-		drawKnob(g, e0, 0.f, dull, L"FREQ", L"\x2014", false, false);
-		drawKnob(g, e1, 0.f, dull, L"GAIN", L"\x2014", false, false);
-		drawKnob(g, e2, 0.f, dull, L"Q",    L"\x2014", false, false);
-		return;
-	}
-
+	if (!hasSelection(s)) return;
 	const int bi = selIndex(s);
-	const Band & band = s.bands[bi];
-
-	KnobGeom k0, k1, k2;
-	knobGeometry(L, 0, k0);
-	knobGeometry(L, 1, k1);
-	knobGeometry(L, 2, k2);
-
-	{
-		const float fn = (float)freqToNorm(band.freq);
-		pfc::string8 v;
-		if (band.freq >= 1000.f) v << pfc::format_float(band.freq / 1000.f, 0, 2) << " kHz";
-		else v << pfc::format_float(band.freq, 0, 1) << " Hz";
-		drawKnob(g, k0, fn, bandColor(bi), L"FREQ",
-		         pfc::stringcvt::string_wide_from_utf8(v), a.hoverKnob == 0 || a.activeKnob == 0);
-	}
-	{
-		const float gn = (float)((band.gainDb + kDbRange) / (2 * kDbRange));
-		pfc::string8 v;
-		if (band.gainDb > 0.05f) v << "+";
-		v << pfc::format_float(band.gainDb, 0, 2) << " dB";
-		drawKnob(g, k1, gn, bandColor(bi), L"GAIN",
-		         pfc::stringcvt::string_wide_from_utf8(v), a.hoverKnob == 1 || a.activeKnob == 1);
-	}
-	{
-		const float qn = (float)(std::log10(band.q / kQMin) / std::log10(kQMax / kQMin));
-		pfc::string8 v; v << pfc::format_float(band.q, 0, 3);
-		drawKnob(g, k2, qn, bandColor(bi), L"Q",
-		         pfc::stringcvt::string_wide_from_utf8(v), a.hoverKnob == 2 || a.activeKnob == 2);
+	const Band &band = s.bands[bi];
+	const float normal[] = {
+		(float)freqToNorm(band.freq),
+		(float)((band.gainDb + kDbRange) / (2 * kDbRange)),
+		(float)(std::log10(band.q / kQMin) / std::log10(kQMax / kQMin))
+	};
+	const wchar_t *labels[] = {L"FREQ", L"GAIN", L"Q"};
+	wchar_t values[kKnobCount][32]{};
+	if (band.freq >= 1000.f) std::swprintf(values[0],32,L"%.3f kHz",band.freq/1000.0);
+	else std::swprintf(values[0],32,L"%.1f Hz",band.freq);
+	std::swprintf(values[1],32,band.gainDb > 0 ? L"+%.2f dB" : L"%.2f dB",band.gainDb);
+	std::swprintf(values[2],32,L"%.3f",band.q);
+	for (int i=0; i<kKnobCount; ++i) {
+		KnobGeom k;
+		knobGeometry(L,i,k);
+		drawKnob(g,k,normal[i],bandColor(bi),labels[i],values[i],
+		         a.hoverKnob==i || a.activeKnob==i || a.valueIndex==i, i==1,
+		         a.valueIndex==i && a.valueInvalid);
 	}
 
 	// Dismissal. The plate covers part of the graph by existing, so it has to be
@@ -3407,9 +3176,9 @@ void drawPanel(Graphics & g, App & a, const Layout & L) {
 	// point brings it back (see onLButtonDown).
 	{
 		const RECT cr = islandCloseRect();
-		Pen pen(Color(255, 150, 156, 168), 1.6f);
-		g.DrawLine(&pen, (INT)cr.left + 7, (INT)cr.top + 7, (INT)cr.right - 7, (INT)cr.bottom - 7);
-		g.DrawLine(&pen, (INT)cr.right - 7, (INT)cr.top + 7, (INT)cr.left + 7, (INT)cr.bottom - 7);
+		Pen pen(kTextDim, ui(1.6f));
+		g.DrawLine(&pen, (INT)cr.left + uiPx(7), (INT)cr.top + uiPx(7), (INT)cr.right - uiPx(7), (INT)cr.bottom - uiPx(7));
+		g.DrawLine(&pen, (INT)cr.right - uiPx(7), (INT)cr.top + uiPx(7), (INT)cr.left + uiPx(7), (INT)cr.bottom - uiPx(7));
 	}
 
 	// Hold to listen: under the X, the same footprint. Dim when the selected shape has no
@@ -3430,12 +3199,12 @@ void drawPanel(Graphics & g, App & a, const Layout & L) {
 		} else if (a.hoverListen && usable) {
 			// A quiet lift, not a button face: this sits inside the dark plate and has to
 			// read as "the same control, under the pointer".
-			SolidBrush hot(Color(255, 44, 47, 55));
+			SolidBrush hot(kHover);
 			g.FillRectangle(&hot, (INT)lr.left, (INT)lr.top,
 			                (INT)(lr.right - lr.left), (INT)(lr.bottom - lr.top));
 		}
 		const Color ink = (a.listenBand >= 0) ? accent
-		                : (usable ? Color(255, 150, 156, 168) : Color(255, 92, 96, 106));
+		                : (usable ? kTextDim : Color(255, 92, 96, 106));
 		drawHeadphones(g, lr, ink);
 	}
 }
@@ -3451,15 +3220,9 @@ void drawPresetField(Graphics & g, App & a) {
 	GetClientRect(a.hwnd, &rc);
 	const HeaderGeom hg = headerGeometry(computeLayout(rc));
 
-	wchar_t label[80] = L"<current>";
-	if (a.model.state().name[0]) {
-		const pfc::stringcvt::string_wide_from_utf8 w(a.model.state().name);
-		if (w.get_ptr()) {
-			std::wcsncpy(label, w.get_ptr(), 79);
-			label[79] = 0;
-		}
-	}
-	paintField(g, hg.preset, label, true, a.popupField == PopupPreset, -1);
+	const char *name = a.savedFile().empty() ? a.model.state().name : a.savedFile().c_str();
+	const auto label = pfc::detail::utf8ToWide(*name ? name : "<current>");
+	paintField(g,hg.preset,label.c_str(),true,a.popupField == PopupPreset,-1);
 }
 
 //! The window title block: the wordmark, the A/B/C tabs, and the header's frame.
@@ -3471,49 +3234,17 @@ void drawPresetField(Graphics & g, App & a) {
 //! the highlight would be one event behind for as long as nothing else rebuilt it.
 void drawHeader(Graphics & g, App & a, const Layout & L) {
 	FontFamily ff(L"Segoe UI");
-	Font fBig(&ff, 17.0f, FontStyleBold, UnitPixel);
-	Font fSmall(&ff, 10.0f, FontStyleRegular, UnitPixel);
+	Font fBig(&ff, ui(17.0f), FontStyleBold, UnitPixel);
+	Font fSmall(&ff, ui(10.0f), FontStyleRegular, UnitPixel);
 	SolidBrush tb(a.topmost ? kAccent : kText);
 	SolidBrush dim(kTextDim);
 
-	RectF r((REAL)(L.header.left + 2), (REAL)(L.header.top + 3), 110.f, 22.f);
-	g.DrawString(L"EzEQ", -1, &fBig, r, &fmtDefault(), &tb);
+	const REAL x = (REAL)L.header.left + ui(3), y = (REAL)L.header.top;
+	g.DrawString(L"EzEQ", -1, &fBig, RectF(x,y+ui(1),ui(68),ui(23)), &fmtDefault(), &tb);
+	const std::wstring version = std::wstring(L"v") + kAppVersion;
+	g.DrawString(version.c_str(),-1,&fSmall,RectF(x,y+ui(23),ui(68),ui(15)),&fmtDefault(),&dim);
 
-	// The version goes in the subtitle rather than an About box.
-	//
-	// This release is meant to be installed by unzipping it over the old folder,
-	// and an overwrite that silently did not happen is indistinguishable from one
-	// that did until something behaves differently. A build number printed in the
-	// window is the cheapest possible check that the new binary is the one running.
-	std::wstring sub = L"parametric EQ    v";
-	sub += kAppVersion;
-	// Measured, then shortened to bare version if it does not fit.
-	//
-	// The rectangle used to be a fixed 200 px and the dropdown starts at 116, so on
-	// a narrow window the tail of this line disappeared under the dropdown - not
-	// clipped, overdrawn, which reads as a rendering bug rather than as a tight
-	// layout. The version number is the part that must survive: it is the check
-	// that the unzip actually replaced the binary.
-	const REAL subAvail = (REAL)(kHeaderWordmarkW - 6);
-	const RectF r2((REAL)(L.header.left + 2), (REAL)(L.header.top + 23), subAvail, 14.f);
-	// Measured from a PointF origin, i.e. unconstrained. Measuring into the layout
-	// rect reports the rect's own width and the fit test is then never true - the
-	// first attempt at this silently did nothing.
-	RectF subMeas;
-	g.MeasureString(sub.c_str(), -1, &fSmall, PointF(0.f, 0.f), &subMeas);
-	if (subMeas.Width > subAvail) sub = std::wstring(L"v") + kAppVersion;
-	g.DrawString(sub.c_str(), -1, &fSmall, r2, &fmtDefault(), &dim);
-
-	// The A/B/C slot tabs.
-	//
-	// Painted rather than created as child windows, for the same reason the band
-	// strip and the output slider are: a themed BS_PUSHBUTTON would be a light
-	// grey rectangle in the middle of a dark header. The visual language is copied
-	// from the band strip - dark chip, accent border and brighter fill when live -
-	// so the two segment rows in the window read as the same kind of control.
-	// 15 px rather than 13: the tabs are as wide as a share of the header, so on a
-	// wide window a 13 px letter was a speck in the middle of a large empty box.
-	Font fTab(&ff, 15.0f, FontStyleBold, UnitPixel);
+	Font fTab(&ff, ui(15.0f), FontStyleBold, UnitPixel);
 	StringFormat sfTab;
 	sfTab.SetAlignment(StringAlignmentCenter);
 	sfTab.SetLineAlignment(StringAlignmentCenter);
@@ -3524,8 +3255,8 @@ void drawHeader(Graphics & g, App & a, const Layout & L) {
 		const bool active = (i == a.activeSlot);
 		const bool hot = (i == a.hoverSlot);
 
-		SolidBrush bgSlot(active ? Color(255, 58, 63, 76)
-		                         : (hot ? Color(255, 41, 44, 53) : Color(255, 30, 33, 40)));
+		SolidBrush bgSlot(active ? kSelected
+		                         : (hot ? kHover : kRaised));
 		g.FillRectangle(&bgSlot, (INT)sr.left, (INT)sr.top,
 		                (INT)(sr.right - sr.left), (INT)(sr.bottom - sr.top));
 
@@ -3630,7 +3361,9 @@ static void buildFooter(App & a, FooterText & t) {
 	// disagree with the picture. Reported as a positive "peak", not as a
 	// headroom, because "peak +9.9 dB" is the fact and "headroom -9.9 dB" is a
 	// double negative the user has to undo in their head.
-	const double peakDb = a.peakDb;
+	// Match the drawn response and emitted Preamp, including presets
+	// whose stored output trim already compensates for boosted bands.
+	const double peakDb = a.peakDb + a.model.state().outputGainDb;
 	// The threshold is 0.05 dB rather than 0: format_float rounds to one decimal,
 	// so anything under it would print as "peak +0.0 dB", which reads as a
 	// warning that has lost its reason.
@@ -3675,13 +3408,13 @@ static void buildFooter(App & a, FooterText & t) {
 //!
 //! Coordinates are the window's, not the band's: the layer's Graphics arrives
 //! translated into the band, so this paints in the same space it always did.
-static RECT shortcutRect(const Layout &L) {
-	return {L.footer.right-94, L.footer.top+1, L.footer.right, L.footer.bottom-1};
+static RECT settingsRect(const Layout &L) {
+	return {L.footer.right-uiPx(94), L.footer.top+1, L.footer.right, L.footer.bottom-1};
 }
 
 static void paintFooter(Graphics & g, const Layout & L, const FooterText & t, bool conflict, bool hot) {
 	FontFamily ff(L"Segoe UI");
-	Font f(&ff, 11.0f, FontStyleRegular, UnitPixel);
+	Font f(&ff, ui(11.0f), FontStyleRegular, UnitPixel);
 	SolidBrush tb(kTextDim);
 	const pfc::string8 & left = t.left;
 	const pfc::string8 & rt = t.rt;
@@ -3698,39 +3431,37 @@ static void paintFooter(Graphics & g, const Layout & L, const FooterText & t, bo
 	// one, which is 182 px on a 918 px client. "INCLUDE NOT INSTALLED - nothing
 	// below is audible" is about 270 px, so it was cut off mid-sentence - the
 	// one message in the window that has to be readable in full.
-	const int kLeftColX  = 10;    // from footer.left
-	const int kLeftColW  = (L.client.right < 880 && left.length() < 48) ? 248 : 300;
-	const int kGap       = 8;
-
-	const REAL midX = (REAL)(L.footer.left + kLeftColX + kLeftColW + kGap);
-	const RECT button = shortcutRect(L);
-	const REAL midW = (REAL)(button.left - kGap) - midX;
-	SolidBrush keyBg(hot ? Color(255,41,44,53) : kCtrlBg);
+	const int leftW = uiPx(L.client.right < uiPx(880) && left.length() < 48 ? 248 : 300);
+	const REAL midX = (REAL)(L.footer.left + uiPx(14) + leftW);
+	const RECT button = settingsRect(L);
+	const REAL midW = (REAL)(button.left-uiPx(8)) - midX;
+	SolidBrush keyBg(hot ? kHover : kCtrlBg);
 	Pen edge(hot ? kAccent : kCtrlEdge);
-	g.FillRectangle(&keyBg, (INT)button.left,(INT)button.top,94,24);
-	g.DrawRectangle(&edge,(INT)button.left,(INT)button.top,93,23);
-	const REAL x=(REAL)button.left+9.f, y=(REAL)button.top+6.f;
-	Pen keyInk(conflict ? kLiveOff : kAccent,1.1f);
-	g.DrawRectangle(&keyInk,x,y,18.f,12.f);
-	for (int row=0;row<2;++row)
-		for (int col=0;col<5;++col)
-			g.DrawLine(&keyInk,x+2+3*col,y+3+3*row,x+3+3*col,y+3+3*row);
-	g.DrawLine(&keyInk,x+5,y+9,x+13,y+9);
+	const RectF box((REAL)button.left,(REAL)button.top,(REAL)(button.right-button.left-1),(REAL)(button.bottom-button.top-1));
+	g.FillRectangle(&keyBg,box);
+	g.DrawRectangle(&edge,box);
+	const REAL x = box.X + ui(10), y = box.Y + box.Height/2;
+	Pen keyInk(conflict ? kLiveOff : kAccent,ui(1.35f));
 	SolidBrush keyLabel(conflict ? kLiveOff : kAccent);
-	Font keyFont(&ff,12.f,FontStyleRegular,UnitPixel);
+	for (int i=-1; i<=1; ++i) {
+		REAL cy=y+ui(5)*i, cx=x+ui(i==0 ? 10.f : 4.f);
+		g.DrawLine(&keyInk,x,cy,x+ui(15),cy);
+		g.FillEllipse(&keyLabel,cx-ui(2),cy-ui(2),ui(4),ui(4));
+	}
+	Font keyFont(&ff,ui(12),FontStyleRegular,UnitPixel);
 	StringFormat keyFmt;
 	keyFmt.SetLineAlignment(StringAlignmentCenter);
-	g.DrawString(conflict ? L"Shortcuts !" : L"Shortcuts",-1,&keyFont,
-	             RectF(x+23.f,(REAL)button.top,62.f,24.f),&keyFmt,&keyLabel);
+	keyFmt.SetFormatFlags(StringFormatFlagsNoWrap);
+	g.DrawString(conflict ? L"Settings !" : L"Settings",-1,&keyFont,
+	             RectF(x+ui(21),box.Y,ui(62),box.Height),&keyFmt,&keyLabel);
+	RectF r((REAL)L.footer.left+ui(6),box.Y,(REAL)leftW,box.Height);
+	g.DrawString(pfc::stringcvt::string_wide_from_utf8(left), -1, &f, r, &keyFmt, &tb);
 
-	RectF r((REAL)(L.footer.left + kLeftColX), (REAL)(L.footer.top + 5), (REAL)kLeftColW, 16.f);
-	g.DrawString(pfc::stringcvt::string_wide_from_utf8(left), -1, &f, r, &fmtDefault(), &tb);
-
-	// Red is reserved for "what you see is not what you hear": buildFooter decides
-	// which of the conditions holds, this only paints it.
 	SolidBrush rb(broken ? kLiveOff : kTextDim);
 	StringFormat sfMid; sfMid.SetAlignment(StringAlignmentCenter);
-	RectF r2(midX, (REAL)(L.footer.top + 5), midW, 16.f);
+	sfMid.SetLineAlignment(StringAlignmentCenter);
+	sfMid.SetFormatFlags(StringFormatFlagsNoWrap);
+	RectF r2(midX, box.Y, midW, box.Height);
 	g.DrawString(pfc::stringcvt::string_wide_from_utf8(rt), -1, &f, r2, &sfMid, &rb);
 }
 
@@ -3750,15 +3481,15 @@ void drawOutSlider(Graphics & g, App & a, const Layout & L) {
 	const bool lit = a.hoverOutSlider || a.dragOutSlider;
 
 	FontFamily ff(L"Segoe UI");
-	Font fVal(&ff, 11.0f, FontStyleRegular, UnitPixel);
-	Font fLbl(&ff, 9.0f, FontStyleRegular, UnitPixel);
+	Font fVal(&ff, ui(11.0f), FontStyleRegular, UnitPixel);
+	Font fLbl(&ff, ui(9.0f), FontStyleRegular, UnitPixel);
 	StringFormat ctr; ctr.SetAlignment(StringAlignmentCenter);
 
 	// Track. The rounded ends are what make it read as a slider rather than as a
 	// scrollbar, which is the other thing a vertical bar in a dark window looks
 	// like.
-	SolidBrush trackBg(Color(255, 40, 43, 51));
-	SolidBrush trackEdge(lit ? Color(255, 96, 102, 116) : Color(255, 62, 66, 78));
+	SolidBrush trackBg(kHover);
+	SolidBrush trackEdge(lit ? Color(255, 96, 102, 116) : kSelected);
 	const int tw = tr.right - tr.left;
 	GraphicsPath tp;
 	tp.AddArc((REAL)tr.left, (REAL)tr.top, (REAL)tw, (REAL)tw, 180.f, 180.f);
@@ -3783,22 +3514,20 @@ void drawOutSlider(Graphics & g, App & a, const Layout & L) {
 	g.FillRectangle(&detent, tr.left - 5, midY - 1, tw + 10, 1);
 
 	// Handle.
-	const int hr = 8;
-	SolidBrush hb(lit ? Color(255, 226, 232, 244) : Color(255, 198, 205, 220));
+	const int hr = uiPx(8);
+	SolidBrush hb(lit ? blend(kText,rgb(0xFFFFFF),28) : blend(kText,kTextDim,24));
 	g.FillEllipse(&hb, (REAL)(tr.left + tw / 2 - hr), (REAL)(hy - hr), (REAL)(hr * 2), (REAL)(hr * 2));
 
-	// Value above the column, caption on its own row below the tick labels -
-	// kGraphBotPad reserves that row. Kept inside the column horizontally so
-	// nothing runs under the graph.
+	// Readouts share the dedicated fader column.
 	pfc::string8 v;
 	if (odb > 0.05) v << "+";
 	v << pfc::format_float(odb, 0, 2) << " dB";
-	RectF rv((REAL)hit.left, (REAL)(hit.top - 16), (REAL)(hit.right - hit.left), 14.f);
-	SolidBrush vt(odb != 0.0 ? Color(255, 214, 220, 232) : Color(255, 150, 158, 174));
+	RectF rv((REAL)hit.left-ui(6), (REAL)hit.top-ui(16), (REAL)(hit.right-hit.left)+ui(12), ui(15));
+	SolidBrush vt(odb != 0.0 ? kText : kTextDim);
 	g.DrawString(pfc::stringcvt::string_wide_from_utf8(v), -1, &fVal, rv, &ctr, &vt);
 
-	RectF rl((REAL)hit.left - 6, (REAL)(hit.bottom + 19), (REAL)(hit.right - hit.left + 12), 12.f);
-	SolidBrush lt(Color(255, 132, 140, 158));
+	RectF rl((REAL)hit.left-ui(6), (REAL)hit.bottom+ui(6), (REAL)(hit.right-hit.left)+ui(12), ui(14));
+	SolidBrush lt(kTextDim);
 	g.DrawString(L"OUTPUT", -1, &fLbl, rl, &ctr, &lt);
 }
 
@@ -3924,7 +3653,7 @@ static bool createLayers(App & a, HDC hdc, int W, int H) {
 //! exactly the state a band is in while it is being used. Compositing only the plot
 //! rectangle would clip it there.
 static RECT curveRect(const Layout & L, int W, int H) {
-	const int pad = 16;
+	const int pad = uiPx(24);
 	RECT r;
 	r.left = L.graph.left - pad;
 	r.top = L.graph.top - pad;
@@ -4073,7 +3802,7 @@ static void drawLiveCurve(App & a, const Layout & L, const RECT & clip) {
 	g.SetSmoothingMode(SmoothingModeAntiAlias);
 	g.SetPixelOffsetMode(PixelOffsetModeHalf);
 	g.SetClip(Rect(clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top));
-	SolidBrush live(Color(255, 246, 205, 90));
+	SolidBrush live(kAccent);
 	g.FillEllipse(&live, (REAL)(lx - 3.5), (REAL)(ly - 3.5), 7.0f, 7.0f);
 }
 
@@ -4233,14 +3962,14 @@ static void drawListenHint(App & a, const RECT & clip) {
 	g.SetSmoothingMode(SmoothingModeAntiAlias);
 	g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 	FontFamily ff(L"Segoe UI");
-	Font f(&ff, 12.5f, FontStyleRegular, UnitPixel);
+	Font f(&ff, ui(12.5f), FontStyleRegular, UnitPixel);
 	StringFormat sf;
 	sf.SetFormatFlags(StringFormatFlagsNoWrap);
 	sf.SetAlignment(StringAlignmentNear);
 	sf.SetLineAlignment(StringAlignmentCenter);
 	RectF ext;
 	g.MeasureString(text, -1, &f, PointF(0, 0), &sf, &ext);
-	const REAL padX = 10.0f, h = 25.0f;
+	const REAL padX = ui(10), h = ui(25);
 	REAL w = ext.Width + padX * 2.0f;
 	if (w < 90.0f) w = 90.0f;
 	REAL x = (REAL)g_island.right - 6.0f - w;
@@ -4251,11 +3980,11 @@ static void drawListenHint(App & a, const RECT & clip) {
 		if (y < (REAL)client.top + 4.0f) y = (REAL)client.top + 4.0f;
 	}
 	g.SetClip(Rect(clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top));
-	SolidBrush bg(Color(235, 24, 26, 31));
-	Pen border(Color(255, 62, 66, 76), 1.0f);
+	SolidBrush bg(translucent(kPanelBg,235));
+	Pen border(kSelected, 1.0f);
 	g.FillRectangle(&bg, x, y, w, h);
 	g.DrawRectangle(&border, x, y, w - 1.0f, h - 1.0f);
-	SolidBrush ink(Color(255, 212, 216, 224));
+	SolidBrush ink(kText);
 	g.DrawString(text, -1, &f, RectF(x + padX, y, w - padX * 2.0f, h), &sf, &ink);
 }
 
@@ -4295,14 +4024,14 @@ static void drawModeHint(App & a, const RECT & clip) {
 	g.SetSmoothingMode(SmoothingModeAntiAlias);
 	g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 	FontFamily ff(L"Segoe UI");
-	Font f(&ff, 12.5f, FontStyleRegular, UnitPixel);
+	Font f(&ff, ui(12.5f), FontStyleRegular, UnitPixel);
 	StringFormat sf;
 	sf.SetFormatFlags(StringFormatFlagsNoWrap);
 	sf.SetAlignment(StringAlignmentNear);
 	sf.SetLineAlignment(StringAlignmentCenter);
 	RectF ext;
 	g.MeasureString(text, -1, &f, PointF(0, 0), &sf, &ext);
-	const REAL padX = 10.0f, h = 25.0f;
+	const REAL padX = ui(10), h = ui(25);
 	REAL w = ext.Width + padX * 2.0f;
 
 	REAL x, y;
@@ -4321,11 +4050,11 @@ static void drawModeHint(App & a, const RECT & clip) {
 	if (x < (REAL)client.left + 4.0f) x = (REAL)client.left + 4.0f;
 
 	g.SetClip(Rect(clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top));
-	SolidBrush bg(Color(235, 24, 26, 31));
-	Pen border(Color(255, 62, 66, 76), 1.0f);
+	SolidBrush bg(translucent(kPanelBg,235));
+	Pen border(kSelected, 1.0f);
 	g.FillRectangle(&bg, x, y, w, h);
 	g.DrawRectangle(&border, x, y, w - 1.0f, h - 1.0f);
-	SolidBrush ink(Color(255, 212, 216, 224));
+	SolidBrush ink(kText);
 	g.DrawString(text, -1, &f, RectF(x + padX, y, w - padX * 2.0f, h), &sf, &ink);
 }
 
@@ -4370,12 +4099,12 @@ static void drawBypassHint(App & a, const RECT & clip) {
 	g.SetSmoothingMode(SmoothingModeAntiAlias);
 	g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 	FontFamily ff(L"Segoe UI");
-	Font f(&ff, 12.5f, FontStyleRegular, UnitPixel);
+	Font f(&ff, ui(12.5f), FontStyleRegular, UnitPixel);
 	StringFormat sf;
 	sf.SetFormatFlags(StringFormatFlagsNoWrap);
 	sf.SetAlignment(StringAlignmentNear);
 	sf.SetLineAlignment(StringAlignmentCenter);
-	const REAL padX = 10.0f, lineH = 19.0f, padY = 5.0f;
+	const REAL padX = ui(10), lineH = ui(19), padY = ui(5);
 
 	REAL x, y, w, h;
 	bool twoLines = false;
@@ -4394,7 +4123,7 @@ static void drawBypassHint(App & a, const RECT & clip) {
 		RectF es;
 		g.MeasureString(shortText, -1, &f, PointF(0, 0), &sf, &es);
 		w = es.Width + padX * 2.0f;
-		h = 25.0f;
+		h = ui(25);
 		x = (REAL)hg.preset.left;
 		const REAL room = (REAL)(hg.btn[0].left - hg.preset.left) - (REAL)kHeaderGap;
 		if (w > room) w = room;
@@ -4404,11 +4133,11 @@ static void drawBypassHint(App & a, const RECT & clip) {
 	if (x < (REAL)client.left + 4.0f) x = (REAL)client.left + 4.0f;
 
 	g.SetClip(Rect(clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top));
-	SolidBrush bg(Color(235, 24, 26, 31));
-	Pen border(Color(255, 62, 66, 76), 1.0f);
+	SolidBrush bg(translucent(kPanelBg,235));
+	Pen border(kSelected, 1.0f);
 	g.FillRectangle(&bg, x, y, w, h);
 	g.DrawRectangle(&border, x, y, w - 1.0f, h - 1.0f);
-	SolidBrush ink(Color(255, 212, 216, 224));
+	SolidBrush ink(kText);
 	if (twoLines) {
 		g.DrawString(line1, -1, &f, RectF(x + padX, y + padY, w - padX * 2.0f, lineH), &sf, &ink);
 		g.DrawString(line2, -1, &f, RectF(x + padX, y + padY + lineH, w - padX * 2.0f, lineH), &sf, &ink);
@@ -4426,62 +4155,43 @@ static void drawBypassHint(App & a, const RECT & clip) {
 static void paintAnalyserColumn(uint32_t * frame, int stridePx,
                                 const uint32_t * cache, const uint32_t * curve,
                                 const AnalyserInk & ink, const RECT & gr,
-                                int x, int r0, int r1, bool inPlot,
-                                double fillTop, double holdLo, double holdHi) {
+                                int x, int r0, int r1, const AnalyserCols *cols) {
 	if (r0 >= r1) return;
 
-	const int topRow = inPlot ? (int)std::floor(fillTop) : (1 << 30);
-	double topFrac = inPlot ? (double)(topRow + 1) - fillTop : 0.0;
-	if (topFrac > 1.0) topFrac = 1.0;
-	if (topFrac < 0.0) topFrac = 0.0;
-	const double pen0 = holdLo - 0.5, pen1 = holdHi + 0.5;
-	// The hold line is a single colour: no gradient.
-	const int kHoldA = 90, kHoldR = 200, kHoldG = 214, kHoldB = 226;
-
-	for (int r = r0; r < r1; ++r) {
-		const size_t o = (size_t)r * (size_t)stridePx + (size_t)x;
-		uint32_t v = cache[o];
-
-		if (inPlot && r >= gr.top && r < gr.bottom) {
-			const size_t i = (size_t)(r - gr.top);
-			if (r > topRow) {
-				v = overInk(v, ink.pr[i], ink.pg[i], ink.pb[i], ink.inv[i]);
-			} else if (r == topRow && topFrac > 0.0) {
-				// The boundary row: the row's colour at fractional coverage, which is
-				// the antialiasing the polygon fill used to provide.
-				const int ai = (int)(ink.a[i] * topFrac + 0.5);
-				v = overInk(v, (unsigned)((ink.r[i] * ai + 127) / 255),
-				              (unsigned)((ink.g[i] * ai + 127) / 255),
-				              (unsigned)((ink.b[i] * ai + 127) / 255),
-				              (unsigned)(255 - ai));
+	const size_t xi=size_t(x-gr.left);
+	const double top=cols ? cols->fillTop[xi] : gr.bottom;
+	const bool filled=top<gr.bottom;
+	const int topRow=int(std::floor(top));
+	const double edge=filled ? cols->edgeRadius[xi] : 0.;
+	const double holdLo=cols ? cols->holdLo[xi] : gr.bottom;
+	const double holdHi=cols ? cols->holdHi[xi] : gr.bottom;
+	// Use the same antialiasing at the full-frame, patch and mark-repair
+	// call sites. Neither trace can paint the silent sentinel at gr.bottom.
+	const auto line=[](uint32_t pixel,const Color &color,int alpha,double lo,double hi,int row) {
+		const double coverage=std::min(hi,double(row+1))-std::max(lo,double(row));
+		if (coverage<=0.) return pixel;
+		const unsigned amount=unsigned(coverage*alpha+.5);
+		return overInk(pixel,(color.GetR()*amount+127)/255,(color.GetG()*amount+127)/255,
+		               (color.GetB()*amount+127)/255,255-amount);
+	};
+	for (int row=r0;row<r1;++row) {
+		const size_t pos=size_t(row)*stridePx+x;
+		uint32_t pixel=cache[pos];
+		if (cols && row>=gr.top && row<gr.bottom) {
+			const size_t i=size_t(row-gr.top);
+			if (row>topRow) {
+				pixel=overInk(pixel,ink.pr[i],ink.pg[i],ink.pb[i],ink.inv[i]);
+			} else if (row==topRow) {
+				const int alpha=int(ink.a[i]*(row+1.-top)+.5);
+				pixel=overInk(pixel,(ink.r[i]*alpha+127)/255,(ink.g[i]*alpha+127)/255,
+				              (ink.b[i]*alpha+127)/255,255-alpha);
 			}
-			// The peak hold, ABOVE the fill only.
-			//
-			// The pen is a 1 px line, but its coverage is the vertical span it sweeps inside a
-			// column (holdLo..holdHi) - so where the hold jumps between neighbouring bins, which
-			// with music is most peaks' edges, that span is tens of rows and the "line" becomes a
-			// 35%-white bar. Over the backdrop that is barely visible; over the teal fill it is a
-			// light grey stripe, and there are hundreds of them: that is the pollution across the
-			// plot. A hold line only means anything where the level is BELOW the peak that was
-			// reached, i.e. above the fill - inside the fill it has nothing to say and everything
-			// to ruin.
-			if (r < topRow) {
-				const double lo = pen0 > (double)r ? pen0 : (double)r;
-				const double hi = pen1 < (double)(r + 1) ? pen1 : (double)(r + 1);
-				double cov = hi - lo;
-				if (cov > 0.0) {
-					if (cov > 1.0) cov = 1.0;
-					const int ai = (int)(kHoldA * cov + 0.5);
-					v = overInk(v, (unsigned)((kHoldR * ai + 127) / 255),
-					              (unsigned)((kHoldG * ai + 127) / 255),
-					              (unsigned)((kHoldB * ai + 127) / 255),
-					              (unsigned)(255 - ai));
-				}
-			}
+			if (filled && row+1>top-edge && row<top+edge)
+				pixel=line(pixel,current.spectrumTrace,spectrumTraceOpacity,top-edge,top+edge,row);
+			else if (holdLo<gr.bottom && row<topRow && row+1>holdLo-.5 && row<holdHi+.5)
+				pixel=line(pixel,current.spectrumHold,spectrumHoldOpacity,holdLo-.5,holdHi+.5,row);
 		}
-
-		v = overPremul(v, curve[o]);
-		frame[o] = v;
+		frame[pos]=overPremul(pixel,curve[pos]);
 	}
 }
 
@@ -4543,7 +4253,7 @@ static void analyserColumns(const RECT & gr, const std::vector<double> & xs,
 		const double cx0 = (double)(gr.left + xi), cx1 = cx0 + 1.0;
 		const double mid = cx0 + 0.5;
 		while (seg < n - 2 && xs[(size_t)seg + 1] <= cx0) ++seg;
-		double yTop = 1e30, yLo = 1e30, yHi = -1e30;
+		double yTop = 1e30, yLo = 1e30, yHi = -1e30, slope = 0.;
 		for (int s = seg; s < n - 1 && xs[(size_t)s] < cx1; ++s) {
 			const double x0 = xs[(size_t)s], x1 = xs[(size_t)s + 1];
 			if (x1 <= cx0 || x0 >= cx1) continue;
@@ -4557,7 +4267,7 @@ static void analyserColumns(const RECT & gr, const std::vector<double> & xs,
 			if (at < lo) at = lo;
 			if (at > hi) at = hi;
 			const double a2 = fy0 + fdy * (at - x0) * k;
-			if (a2 < yTop) yTop = a2;
+			if (a2 < yTop) { yTop=a2; slope=std::abs(fdy*k)*(hi-lo); }
 			const double hy0 = yHold[(size_t)s], hdy = yHold[(size_t)s + 1] - hy0;
 			double hb0 = hy0 + hdy * (lo - x0) * k;
 			double hb1 = hy0 + hdy * (hi - x0) * k;
@@ -4568,6 +4278,9 @@ static void analyserColumns(const RECT & gr, const std::vector<double> & xs,
 		if (yTop > 1e29) yTop = (double)gr.bottom;
 		if (yLo > 1e29) { yLo = (double)gr.bottom; yHi = (double)gr.bottom; }
 		c.fillTop[(size_t)xi] = yTop;
+		// One anti-aliased outline across each column, including steep
+		// transitions. It stays narrow at the crest of a peak.
+		c.edgeRadius[xi] = .56 + .5*slope;
 		c.holdLo[(size_t)xi] = yLo;
 		c.holdHi[(size_t)xi] = yHi;
 	}
@@ -4599,13 +4312,8 @@ static void paintAnalyserFull(App & a, const Layout & L, const AnalyserCols & co
 	const int bottom = c.bottom > cr.bottom ? cr.bottom : c.bottom;
 	for (int x = c.left; x < c.right; ++x) {
 		const int xi = x - gr.left;
-		if (xi >= 0 && xi < cols.gw) {
-			paintAnalyserColumn(frame, stride, cache, curve, a.ink, gr, x, top, bottom, true,
-			                    cols.fillTop[(size_t)xi], cols.holdLo[(size_t)xi], cols.holdHi[(size_t)xi]);
-		} else {
-			paintAnalyserColumn(frame, stride, cache, curve, a.ink, gr, x, top, bottom, false,
-			                    0.0, 0.0, 0.0);
-		}
+		paintAnalyserColumn(frame,stride,cache,curve,a.ink,gr,x,top,bottom,
+		                    xi>=0 && xi<cols.gw ? &cols : nullptr);
 	}
 }
 
@@ -4671,10 +4379,9 @@ static RECT patchAnalyser(App & a, const Layout & L, const AnalyserCols & cols) 
 	for (int xi = 0; xi < cols.gw; ++xi) {
 		const double fNew = cols.fillTop[(size_t)xi];
 		const double fOld = a.patchCols.fillTop[(size_t)xi];
-		const double fMin = fOld < fNew ? fOld : fNew;
-		const double fMax = fOld > fNew ? fOld : fNew;
-		int r0 = (int)std::floor(fMin) - 1;
-		int r1 = (int)std::floor(fMax) + 2;
+		const double oldEdge=a.patchCols.edgeRadius[xi], newEdge=cols.edgeRadius[xi];
+		int r0=int(std::floor(std::min(fOld-oldEdge,fNew-newEdge)))-1;
+		int r1=int(std::ceil(std::max(fOld+oldEdge,fNew+newEdge)))+1;
 		const double hOldLo = a.patchCols.holdLo[(size_t)xi], hOldHi = a.patchCols.holdHi[(size_t)xi];
 		const double hNewLo = cols.holdLo[(size_t)xi], hNewHi = cols.holdHi[(size_t)xi];
 		const int p0 = (int)std::floor((hOldLo < hNewLo ? hOldLo : hNewLo) - 0.5) - 1;
@@ -4684,8 +4391,8 @@ static RECT patchAnalyser(App & a, const Layout & L, const AnalyserCols & cols) 
 		if (r0 < gr.top) r0 = gr.top;
 		if (r1 > gr.bottom) r1 = gr.bottom;
 		if (r0 >= r1) continue;
-		paintAnalyserColumn(frame, stride, cache, curve, a.ink, gr, gr.left + xi, r0, r1, true,
-		                    fNew, hNewLo, hNewHi);
+		if (fOld==fNew && oldEdge==newEdge && hOldLo==hNewLo && hOldHi==hNewHi) continue;
+		paintAnalyserColumn(frame,stride,cache,curve,a.ink,gr,gr.left+xi,r0,r1,&cols);
 		if (r0 < lo) lo = r0;
 		if (r1 > hi) hi = r1;
 	}
@@ -4697,6 +4404,28 @@ static RECT patchAnalyser(App & a, const Layout & L, const AnalyserCols & cols) 
 	r.top = lo;
 	r.bottom = hi;
 	return r;
+}
+
+// A sliding panel may cover a tick halfway through a number. Hide the
+// exposed fragment in the frame, leaving the cached label intact for the
+// next slide. Spectrum-only updates normally end above this row.
+constexpr int tickHalfWidth = 11;
+static void maskCutTicks(App &a,const Layout &l,const RECT &clip) {
+	const int y = l.graph.bottom + uiPx(4);
+	if (clip.bottom<=y || clip.top>=l.footer.top || IsRectEmpty(&g_island)) return;
+	const RECT panel = islandPaintBounds(a);
+	const int pad = uiPx(tickHalfWidth);
+	for (const auto &tick : kTicks) {
+		if (!tick.label) continue;
+		const int x = (int)std::lround(freqToX(tick.f,l.graph));
+		if (std::abs(x-panel.left)>pad && std::abs(x-panel.right)>pad) continue;
+		const RECT label{x-pad,y,x+pad,l.graph.bottom+uiPx(20)};
+		RECT crop;
+		if (IntersectRect(&crop,&clip,&label)) {
+			SetDCBrushColor(a.frameDc,kBg.ToCOLORREF());
+			FillRect(a.frameDc,&crop,(HBRUSH)GetStockObject(DC_BRUSH));
+		}
+	}
 }
 
 //! One rectangle of the window: a copy of it, plus the compositing that goes into it when the
@@ -4761,6 +4490,7 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 			restoreMarkBoxes(a, Lu, u);
 			drawListenShade(a, Lu, u);
 			drawLiveCurve(a, Lu, u);
+			maskCutTicks(a,Lu,u);
 			paintNodes(a, u);              // the points go above the live curve, always
 			if (islandHit) paintIsland(a, ov);
 			// The two hint boxes hang BELOW the header, so a patch - whose top edge is the
@@ -4825,6 +4555,7 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 				cols.resize(gw > 0 ? gw : 0);
 				for (int i = 0; i < cols.gw; ++i) {
 					cols.fillTop[(size_t)i] = (double)L.graph.bottom;
+					cols.edgeRadius[i]=0.;
 					cols.holdLo[(size_t)i] = (double)L.graph.bottom;
 					cols.holdHi[(size_t)i] = (double)L.graph.bottom;
 				}
@@ -4847,6 +4578,7 @@ static void paintRect(App & a, HDC hdc, const RECT & upd, bool & footPainted, bo
 			drawListenShade(a, L, cl);
 			drawLiveCurve(a, L, cl);
 		}
+		maskCutTicks(a,L,u);
 		paintNodes(a, u);
 	}
 
@@ -5234,8 +4966,8 @@ bool spectrumTick(App & a) {
 //! because the frame is the system's - it changes with DPI and with the theme.
 static int minimalWindowH(HWND hwnd) {
 	RECT wr, cr;
-	if (!hwnd || !GetWindowRect(hwnd, &wr) || !GetClientRect(hwnd, &cr)) return kMinimalClientH;
-	return kMinimalClientH + ((wr.bottom - wr.top) - (cr.bottom - cr.top));
+	if (!hwnd || !GetWindowRect(hwnd, &wr) || !GetClientRect(hwnd, &cr)) return uiPx(kMinimalClientH);
+	return uiPx(kMinimalClientH) + ((wr.bottom - wr.top) - (cr.bottom - cr.top));
 }
 
 //! Switches the view. One function, because a view change touches four things that have to
@@ -5318,6 +5050,8 @@ void setViewMode(App & a, int mode) {
 // Actions
 // ===========================================================================
 void refreshControls(App & a) {
+	if (a.btnDelete && bool(IsWindowEnabled(a.btnDelete)) == a.savedFile().empty())
+		EnableWindow(a.btnDelete,!a.savedFile().empty());
 	// Both band controls are paint now, so refreshing them is one invalidation: they read
 	// the model when the island next paints, and their lists are built when they are
 	// opened. There is no control whose text has to be pushed, no window to enable or
@@ -5346,6 +5080,7 @@ static void adoptState(App & a, const State & s) {
 
 void applyState(App & a, const State & s) {
 	adoptState(a, s);
+	placeIsland(a);
 	a.meterStructureRev = 0xFFFFFFFFu;   // a different curve: re-attach every meter
 	commit(a);
 	refreshControls(a);
@@ -5462,7 +5197,7 @@ bool hitTestBypass(const Layout & L, POINT pt) {
 //! by logLayout, so a probe clicks what the window actually answers to.
 RECT wordmarkRect(const Layout & L) {
 	return RECT{ L.header.left, L.header.top,
-	             L.header.left + kHeaderWordmarkW - kHeaderGap, L.header.bottom };
+	             L.header.left + uiPx(kHeaderWordmarkW) - uiPx(kHeaderGap), L.header.bottom };
 }
 
 bool hitTestWordmark(const Layout & L, POINT pt) {
@@ -5593,7 +5328,7 @@ RECT promptEditRect() {
 	r.right = kPromptClientW - kPromptPad;
 	r.top = kPromptEditY;
 	r.bottom = kPromptEditY + kPromptEditH;
-	return r;
+	return uiRect(r);
 }
 RECT promptBtnRect(int which) {
 	const int by = kPromptClientH - kPromptPad - kPromptBtnH;
@@ -5607,14 +5342,20 @@ RECT promptBtnRect(int which) {
 		r.right = kPromptClientW - kPromptPad;
 		r.left = r.right - kPromptBtnW;
 	}
-	return r;
+	return uiRect(r);
 }
 bool promptPtIn(const RECT & r, POINT p) {
 	return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
 }
 
+enum class PresetPrompt { SaveAs, Delete, Replace };
 struct PromptState {
+	PresetPrompt action = PresetPrompt::SaveAs;
+	bool confirming() const { return action != PresetPrompt::SaveAs; }
+	bool confirmSelected = false;
+	std::wstring warning;
 	HWND edit = nullptr;
+	HFONT font = nullptr;
 	//! Set while the edit control is still alive - see the WM_COMMAND IDOK case.
 	std::wstring text;
 	bool done = false;
@@ -5630,21 +5371,10 @@ struct PromptState {
 //! window procedure needs to reach it without a per-window allocation.
 PromptState g_prompt;
 
-//! Shared with the prompt's WM_CTLCOLOREDIT. The edit is the one native control
-//! left in here, because text entry and IME are not worth reimplementing; it is
-//! made to look like the rest of the window rather than left as a white box in a
-//! dark dialog.
-HBRUSH promptEditBrush() {
-	static HBRUSH b = CreateSolidBrush(RGB(20, 22, 27));
-	return b;
-}
-
-//! One button. Save is the affirmative one, so it gets the brighter surface and
-//! the warm text; Cancel stays quiet.
 //! The whole dialog, painted with the same palette as the main window.
-void promptPaint(HWND h) {
-	PAINTSTRUCT ps;
-	HDC dc = BeginPaint(h, &ps);
+void promptPaint(HWND h, HDC target=nullptr) {
+	PAINTSTRUCT ps{};
+	HDC dc = target ? target : BeginPaint(h, &ps);
 	RECT rc; GetClientRect(h, &rc);
 	const int W = rc.right, H = rc.bottom;
 
@@ -5656,26 +5386,35 @@ void promptPaint(HWND h) {
 		g.SetSmoothingMode(SmoothingModeAntiAlias);
 		g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
-		SolidBrush bg(Color(255, 28, 30, 36));
+		SolidBrush bg(kPanelBg);
 		g.FillRectangle(&bg, 0, 0, W, H);
 
 		FontFamily ff(L"Segoe UI");
-		Font fLbl(&ff, 12.0f, FontStyleRegular, UnitPixel);
-		RectF rl((REAL)kPromptPad, (REAL)16, (REAL)(W - kPromptPad * 2), 18.f);
-		// Warm yellow, as asked for: this is the one line that says what the
-		// dialog is for, and on a dark panel a warm label is the thing the eye
-		// lands on first without being told to.
-		SolidBrush yb(Color(255, 240, 200, 90));
-		g.DrawString(L"Save this curve as:", -1, &fLbl, rl, &fmtDefault(), &yb);
-
-		dialogButton(g, promptBtnRect(0), true, L"Save", g_prompt.hot == 0, g_prompt.down == 0);
-		dialogButton(g, promptBtnRect(1), false, L"Cancel", g_prompt.hot == 1, g_prompt.down == 1);
+		Font fLbl(&ff, ui(12.0f), FontStyleRegular, UnitPixel);
+		RectF rl(ui(kPromptPad), ui(16), W - ui(kPromptPad * 2), ui(18));
+		const bool deleting=g_prompt.action==PresetPrompt::Delete;
+		const bool confirm=g_prompt.confirming();
+		const wchar_t *caption=deleting ? L"Delete this saved preset permanently?" :
+				confirm ? L"Replace this saved preset?" : L"Save this curve as";
+		const bool warning=!g_prompt.warning.empty();
+		SolidBrush yb(warning || deleting ? kLiveOff : kAccent);
+		g.DrawString(warning ? g_prompt.warning.c_str() : caption,-1,&fLbl,rl,&fmtDefault(),&yb);
+		if (confirm) {
+			SolidBrush text(kTextDim);
+			Font detail(&ff,ui(11.f),FontStyleRegular,UnitPixel);
+			g.DrawString(deleting ? L"Current EQ settings stay in place." : L"The saved curve will be replaced.",
+			             -1,&detail,RectF(ui(kPromptPad),ui(91),ui(197),ui(20)),&fmtDefault(),&text);
+		}
+		const bool primary=!confirm || g_prompt.confirmSelected;
+		dialogButton(g,promptBtnRect(0),primary,deleting ? L"Delete" : confirm ? L"Replace" : L"Save",
+		             g_prompt.hot==0,g_prompt.down==0);
+		dialogButton(g,promptBtnRect(1),!primary,L"Cancel",g_prompt.hot==1,g_prompt.down==1);
 	}
 	BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
 	SelectObject(mem, old);
 	DeleteObject(bmp);
 	DeleteDC(mem);
-	EndPaint(h, &ps);
+	if (!target) EndPaint(h, &ps);
 }
 
 //! Commits the dialog: read the edit while it is still alive, then close.
@@ -5688,10 +5427,22 @@ void promptPaint(HWND h) {
 //! file at all. From the outside that is indistinguishable from the button doing
 //! nothing, which is exactly how it was reported.
 void promptCommit(HWND h, bool ok) {
-	if (ok) {
-		wchar_t buf[160] = { 0 };
-		if (g_prompt.edit) GetWindowTextW(g_prompt.edit, buf, 159);
-		g_prompt.text = buf;
+	if (ok && !g_prompt.confirming()) {
+		wchar_t buf[260]{};
+		GetWindowTextW(g_prompt.edit,buf,260);
+		g_prompt.text=buf;
+		const auto raw=pfc::detail::wideToUtf8(buf);
+		if (raw.find_first_not_of(" ")==std::string::npos)
+			g_prompt.warning=L"Enter a name for your preset.";
+		else if (PresetStore::isFactory(PresetStore::fileStem(raw.c_str())))
+			g_prompt.warning=L"Factory names are reserved. Choose another name.";
+		else g_prompt.warning.clear();
+		if (!g_prompt.warning.empty()) {
+			SetFocus(g_prompt.edit);
+			SendMessageW(g_prompt.edit,EM_SETSEL,0,-1);
+			InvalidateRect(h,nullptr,FALSE);
+			return;
+		}
 	}
 	g_prompt.ok = ok;
 	g_prompt.done = true;
@@ -5712,21 +5463,23 @@ LRESULT CALLBACK promptProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 		// There are no button controls any more, but the edit keeps its own ID.
 		const RECT er = promptEditRect();
 		g_prompt.edit = CreateWindowExW(0, L"EDIT", L"",
-		                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+		                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL |
+		                                (g_prompt.confirming() ? ES_READONLY : 0),
 		                                er.left, er.top, er.right - er.left, er.bottom - er.top,
 		                                h, (HMENU)2001, nullptr, nullptr);
 		HFONT f = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
 		NONCLIENTMETRICSW ncm = { sizeof(ncm) };
 		if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
-			HFONT created = CreateFontIndirectW(&ncm.lfMessageFont);
-			if (created) f = created;
+			ncm.lfMessageFont.lfHeight = -uiPx(15);
+			g_prompt.font = CreateFontIndirectW(&ncm.lfMessageFont);
+			if (g_prompt.font) f = g_prompt.font;
 		}
 		if (g_prompt.edit) SendMessageW(g_prompt.edit, WM_SETFONT, (WPARAM)f, TRUE);
 		// The same dark caption as the main window. Without this the restyled
 		// dialog is a dark panel under a white title strip.
 		applyDarkTitleBar(h);
 		// No SetFocus here. The window is not visible yet, so focus set now does
-		// not stick - see promptForPresetName, which sets it after ShowWindow.
+		// not stick - see presetPrompt, which sets it after ShowWindow.
 		return 0;
 	}
 
@@ -5736,15 +5489,32 @@ LRESULT CALLBACK promptProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 	case WM_ERASEBKGND:
 		return 1;
 
+	case WM_COMMAND:
+		if (HIWORD(wp)==EN_CHANGE && !g_prompt.warning.empty()) {
+			g_prompt.warning.clear();
+			InvalidateRect(h,nullptr,FALSE);
+		}
+		break;
+	case WM_PRINTCLIENT:
+		if (wp) {
+			auto dc=(HDC)wp;
+			promptPaint(h,dc);
+			const RECT r=promptEditRect();
+			const int saved=SaveDC(dc);
+			SetViewportOrgEx(dc,r.left,r.top,nullptr);
+			IntersectClipRect(dc,0,0,r.right-r.left,r.bottom-r.top);
+			SendMessageW(g_prompt.edit,WM_PRINT,wp,PRF_CLIENT|PRF_ERASEBKGND);
+			RestoreDC(dc,saved);
+		}
+		return 0;
 	case WM_PAINT:
 		promptPaint(h);
 		return 0;
 
+	case WM_CTLCOLORSTATIC:
 	case WM_CTLCOLOREDIT:
 		SetBkMode((HDC)wp, OPAQUE);
-		SetBkColor((HDC)wp, RGB(20, 22, 27));
-		SetTextColor((HDC)wp, RGB(228, 232, 240));
-		return (LRESULT)promptEditBrush();
+		return (LRESULT)controlBackground((HDC)wp,kCtrlBg,kText);
 
 	case WM_MOUSEMOVE: {
 		const POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -5788,7 +5558,7 @@ LRESULT CALLBACK promptProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 }
 
 //! Shows the prompt and, on OK, replaces `inout` with what was typed.
-bool promptForPresetName(HWND parent, std::wstring & inout) {
+bool presetPrompt(HWND parent, std::wstring & inout, PresetPrompt action) {
 	static bool registered = false;
 	if (!registered) {
 		WNDCLASSEXW wc = { sizeof(wc) };
@@ -5826,15 +5596,21 @@ bool promptForPresetName(HWND parent, std::wstring & inout) {
 	// ~40 px tall, the client came up short, and the buttons were clipped along
 	// the bottom. AdjustWindowRectEx asks Windows what the frame costs, so the
 	// client is the size the layout was designed for on any machine.
-	RECT want = { 0, 0, kPromptClientW, kPromptClientH };
+	RECT want = uiRect({0,0,kPromptClientW,kPromptClientH});
 	AdjustWindowRectEx(&want, style, FALSE, exStyle);
 	const int W = want.right - want.left;
 	const int H = want.bottom - want.top;
 
 	RECT pr; GetWindowRect(parent, &pr);
-	const int x = pr.left + ((pr.right - pr.left) - W) / 2;
-	const int y = pr.top + ((pr.bottom - pr.top) - H) / 2;
+	MONITORINFO monitor{sizeof(monitor)};
+	GetMonitorInfoW(MonitorFromWindow(parent,MONITOR_DEFAULTTONEAREST),&monitor);
+	const RECT &work = monitor.rcWork;
+	const int x = clampi(pr.left + (pr.right-pr.left-W)/2,work.left,work.right-W);
+	const int y = clampi(pr.top + (pr.bottom-pr.top-H)/2,work.top,work.bottom-H);
 
+	g_prompt.action=action;
+	g_prompt.warning.clear();
+	g_prompt.confirmSelected=false;
 	g_prompt.done = false;
 	g_prompt.ok = false;
 	g_prompt.edit = nullptr;
@@ -5842,7 +5618,9 @@ bool promptForPresetName(HWND parent, std::wstring & inout) {
 	g_prompt.down = -1;
 	g_prompt.text.clear();
 
-	HWND h = CreateWindowExW(exStyle, kPromptClass, L"Save preset as", style,
+	const auto title=action==PresetPrompt::Delete ? L"Delete preset" :
+	                 action==PresetPrompt::Replace ? L"Replace preset" : L"Save preset as";
+	HWND h = CreateWindowExW(exStyle, kPromptClass, title, style,
 	                         x, y, W, H, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
 	if (!h) {
 		logLine("prompt: CreateWindowExW failed err=%lu", (unsigned long)GetLastError());
@@ -5861,7 +5639,7 @@ bool promptForPresetName(HWND parent, std::wstring & inout) {
 	// route it to - so typing does nothing at all. The prompt opened, accepted
 	// no input and could only be cancelled.
 	SetWindowTextW(g_prompt.edit, inout.c_str());
-	SendMessageW(g_prompt.edit, EM_SETSEL, 0, -1);
+	SendMessageW(g_prompt.edit, EM_SETSEL, 0, g_prompt.confirming() ? 0 : -1);
 	SetFocus(g_prompt.edit);
 
 	// Modal loop.
@@ -5875,7 +5653,12 @@ bool promptForPresetName(HWND parent, std::wstring & inout) {
 	MSG msg;
 	while (!g_prompt.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
 		if (msg.message == WM_KEYDOWN && (msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE)) {
-			promptCommit(h, msg.wParam == VK_RETURN);
+			promptCommit(h,msg.wParam==VK_RETURN && (!g_prompt.confirming() || g_prompt.confirmSelected));
+			continue;
+		}
+		if (g_prompt.confirming() && msg.message==WM_KEYDOWN && msg.wParam==VK_TAB) {
+			g_prompt.confirmSelected=!g_prompt.confirmSelected;
+			InvalidateRect(h,nullptr,FALSE);
 			continue;
 		}
 		TranslateMessage(&msg);
@@ -5886,67 +5669,61 @@ bool promptForPresetName(HWND parent, std::wstring & inout) {
 
 	// The text was captured in promptCommit, while the edit still existed.
 	// Nothing to read here any more.
-	if (g_prompt.ok) inout = g_prompt.text;
+	if (g_prompt.font) { DeleteObject(g_prompt.font); g_prompt.font = nullptr; }
+	if (g_prompt.ok && !g_prompt.confirming()) inout = g_prompt.text;
 	return g_prompt.ok;
 }
 
-void onSave(App & a, bool asNew) {
-	State & s = a.model.state();
-	pfc::string8 name(s.name);
+static void showEditNotice(App &a,const std::string &text);
 
-	// Save As asks; Save only asks when there is no name to save under.
-	if (asNew || name.isEmpty()) {
-		const pfc::stringcvt::string_wide_from_utf8 def(name.isEmpty() ? "My EQ" : name.get_ptr());
-		std::wstring w(def.get_ptr());
-		if (!promptForPresetName(a.hwnd, w)) return;      // cancelled - nothing written
-		name = pfc::stringcvt::string_utf8_from_wide(w.c_str()).get_ptr();
-		if (name.isEmpty()) return;
-		// Overwriting someone's preset is worth one question. The old code
-		// silently invented a new name instead, which is why "Save As" could
-		// never actually overwrite or rename anything.
-		if (a.presets.exists(name)) {
-			pfc::string8 msg;
-			msg << "A preset called \"" << name.get_ptr() << "\" already exists.\n\nReplace it?";
-			if (MessageBoxW(a.hwnd, pfc::stringcvt::string_wide_from_utf8(msg), L"EzEQ",
-			                MB_YESNO | MB_ICONQUESTION) != IDYES)
-				return;
+// Only an explicitly bound saved file is a direct Save target. Factory
+// definitions and old slots without a binding always enter Save As.
+void onSave(App &a, bool asNew) {
+	auto &store=a.presets;
+	State &s=a.model.state();
+	store.refresh();
+	std::string stem=a.savedFile();
+	auto index=store.find(stem);
+	const bool copy=PresetStore::isFactory(stem.empty() ? s.name : stem);
+	if (asNew || index==store.count() || copy) {
+		std::string proposal=stem.empty() ? s.name : stem;
+		if (proposal.empty()) proposal="My EQ";
+		if (copy) {
+			const auto base=proposal+" Copy";
+			proposal=base;
+			for (int n=2;store.find(proposal)!=store.count();++n)
+				proposal=base+" "+std::to_string(n);
+		}
+		std::wstring text=pfc::detail::utf8ToWide(proposal.c_str());
+		if (!presetPrompt(a.hwnd,text,PresetPrompt::SaveAs)) return;
+		stem=PresetStore::fileStem(pfc::detail::wideToUtf8(text.c_str()).c_str());
+		store.refresh();
+		index=store.find(stem);
+		if (index<store.count()) {
+			stem=store.names()[index].get_ptr();
+			auto file=pfc::detail::utf8ToWide(stem.c_str())+L".fzeq";
+			if (!presetPrompt(a.hwnd,file,PresetPrompt::Replace)) return;
 		}
 	}
-	if (name.isEmpty()) return;
-	logLine("preset: saving name='%s'", name.get_ptr());
-	// The name must be written into the state BEFORE the state is saved.
-	//
-	// It used to be copied in afterwards - it was the line right after the save
-	// call - which silently stored the PREVIOUS name in the file: the preset was
-	// written under the new name while its State still carried the old one, so
-	// loading it back brought the old name with it. Nothing on screen revealed
-	// that until a full save/load round trip.
-	copyName(s.name, name.get_ptr());
-	a.edits.last.state = s;
 
-	// A preset describes the sound, not whether the layer happened to be bypassed when it
-	// was saved. The file is written with bypass off for the same reason the view mode is
-	// not stored in a preset: the person who loads it next did not ask for the state the
-	// person who saved it was in. Loading ignores the field anyway (adoptState), so this
-	// only keeps the file honest about what it is.
-	State toSave = s;
-	toSave.bypass = 0;
-	if (!a.presets.save(name, toSave)) {
-		// A failed save is an explicit user action failing, so it says so. The
-		// original only wrote to the host console, which a standalone window does
-		// not have - and a save that silently does nothing is worse than an
-		// interruption.
-		logLine("preset: save FAILED for '%s'", name.get_ptr());
-		pfc::string8 msg;
-		msg << "Could not save the preset \"" << name.get_ptr() << "\".\n\n"
-		    << "Check that the presets folder next to EzEQ.exe is writable.";
-		MessageBoxW(a.hwnd, pfc::stringcvt::string_wide_from_utf8(msg), L"EzEQ",
-		            MB_OK | MB_ICONWARNING);
+	// The active label and undo history change only after the file is safe.
+	State toSave=s;
+	toSave.bypass=0;
+	const bool existing=index<store.count();
+	if (existing) stem=store.names()[index].get_ptr();
+	const bool ok=existing ? store.overwrite(index,toSave) : store.save(stem.c_str(),toSave,false);
+	if (!ok) {
+		logLine("preset: save FAILED for '%s' err=%lu",stem.c_str(),GetLastError());
+		showEditNotice(a,"Save failed. Check file permissions.");
 		return;
 	}
-	// Nothing to rebuild: the field reads the model every frame. The log still records the
-	// name, because the field itself is paint and nothing can read it from outside.
-	logLine("ui: preset name '%s'", (const char *)a.model.state().name);
+	a.savedFiles[a.activeSlot]=stem;
+	PresetStore::label(s,stem);
+	a.edits.last.file=stem;
+	a.edits.last.state=s;
+	refreshControls(a);
+	showEditNotice(a,"Preset saved");
+	logLine("ui: preset name '%s'",stem.c_str());
 }
 
 //! Turns the analyser on or off, and stops the capture stream with it.
@@ -5971,28 +5748,43 @@ void onSpectrumToggle(App & a) {
 	InvalidateRect(a.hwnd, nullptr, FALSE);
 }
 
-void onDelete(App & a) {
-	// The preset the field names, matched by name: the list is rebuilt from the folder on
-	// every save and delete, so an index does not survive either one.
-	if (!a.model.state().name[0]) return;
-	const pfc::stringcvt::string_wide_from_utf8 want(a.model.state().name);
+void onDelete(App &a) {
+	const std::string stem=a.savedFile();
+	if (stem.empty()) return;
+	auto file=pfc::detail::utf8ToWide(stem.c_str())+L".fzeq";
+	if (!presetPrompt(a.hwnd,file,PresetPrompt::Delete)) return;
+	// Re-scan after the confirmation. A directory index from before a
+	// modal loop could now identify a completely different file.
 	a.presets.refresh();
-	for (t_size i = 0; i < a.presets.count(); ++i) {
-		if (pfc::stringcvt::string_wide_from_utf8(a.presets.names()[i]) != want.get_ptr()) continue;
-		a.presets.erase(i);
-		logLine("preset: deleted '%s'", (const char *)a.model.state().name);
-		// The curve stays as it is; only its name no longer exists on disk.
-		a.model.state().name[0] = 0;
-		a.edits.last.state.name[0] = 0;
-		break;
+	const auto i=a.presets.find(stem);
+	if (i==a.presets.count() || stem!=a.presets.names()[i].get_ptr()) {
+		showEditNotice(a,"Preset missing. Check the saved list.");
+		return;
 	}
-	layoutChildren(a);   // the island pointed at the band that just went away
+	if (!a.presets.erase(i)) {
+		const DWORD error=GetLastError();
+		logLine("preset: delete FAILED for '%s' err=%lu",stem.c_str(),error);
+		showEditNotice(a,error==ERROR_SHARING_VIOLATION ? "Delete failed. File in use." :
+		                 "Delete failed. Check permissions.");
+		return;
+	}
+	for (int slot=0;slot<kSlotCount;++slot) {
+		if (a.savedFiles[slot]!=stem) continue;
+		a.savedFiles[slot].clear();
+		a.slotSet.slots[slot].name[0]=0;
+	}
+	a.model.state().name[0]=0;
+	a.edits.forgetFile(stem);
+	refreshControls(a);
+	showEditNotice(a,"Preset deleted. Current EQ kept.");
+	logLine("preset: deleted '%s'",stem.c_str());
 }
 
 // ===========================================================================
 // Interaction
 // ===========================================================================
-void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([&] { RECT rc; GetClientRect(a.hwnd, &rc); return rc; }());
+void onMouseMove(App & a, POINT pt, int mods) {
+	const Layout L = computeLayout([&] { RECT rc; GetClientRect(a.hwnd, &rc); return rc; }());
 	State & s = a.model.state();
 	const int bi = selIndex(s);
 	// Shift = fine adjust, the convention in every DAW.
@@ -6000,7 +5792,7 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 
 	if (a.dragDynSlider >= 0) {
 		if (!hasSelection(s) || a.dragDynSlider >= kDynKnobCount) { a.dragDynSlider = -1; return; }
-		dynSliderApply(s.bands[bi], kKnobThreshold + a.dragDynSlider, pt.y, (mods & MK_SHIFT) != 0);
+		dynSliderApply(s.bands[bi], a.dragDynSlider, pt.y, (mods & MK_SHIFT) != 0);
 		commit(a);
 		InvalidateRect(a.hwnd, nullptr, FALSE);
 		return;
@@ -6034,7 +5826,9 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 		return;
 	}
 	if (a.activeKnob >= 0) {
-		const int dy = a.dragOrigin.y - pt.y;
+		const float dy = (a.dragOrigin.y - pt.y) / g_uiScale;
+		a.dragOrigin = pt;
+		if (!dy) return;
 		if (!hasSelection(s)) { a.activeKnob = -1; return; }
 		if (a.activeKnob == 0) {
 			const float t = (float)freqToNorm(s.bands[bi].freq);
@@ -6046,36 +5840,6 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 			const float qn = (float)(std::log10(s.bands[bi].q / kQMin) / std::log10(kQMax / kQMin));
 			const float nq = clampf(qn + dy * 0.006f * fine, 0.f, 1.f);
 			s.bands[bi].q = (float)(kQMin * std::pow(kQMax / kQMin, nq));
-		} else {
-			// The dynamic row: same relative-drag behaviour as the three above.
-			Band & bd = s.bands[bi];
-			switch (a.activeKnob) {
-			case kKnobThreshold: {
-				// Drag up raises the threshold, toward 0 dB - the same direction as the
-				// slider, which is the same direction as EQuart's knob and every other
-				// number in the window. 80 dB over the travel, so 0.2 dB per pixel.
-				const float t0 = (float)ezdyn::normThresholdDb((double)bd.dynThrDb);
-				const float nt = clampf(t0 + dy * 0.0025f * fine, 0.f, 1.f);
-				bd.dynThrDb = (float)ezdyn::mapThresholdDb(nt);
-				break;
-			}
-			case kKnobRatio:
-				bd.dynRatio = clampf(bd.dynRatio + dy * 0.004f * fine, 0.0f, (float)ezdyn::kRatioMax);
-				break;
-			case kKnobAttack: {
-				const float t0 = (float)(std::log(bd.dynAtkMs / 0.5f) / std::log(200.0f));
-				const float nt = clampf(t0 + dy * 0.006f * fine, 0.f, 1.f);
-				bd.dynAtkMs = (float)(0.5 * std::pow(200.0, nt));
-				break;
-			}
-			case kKnobRelease: {
-				const float t0 = (float)(std::log(bd.dynRelMs / 20.0f) / std::log(100.0f));
-				const float nt = clampf(t0 + dy * 0.006f * fine, 0.f, 1.f);
-				bd.dynRelMs = (float)(20.0 * std::pow(100.0, nt));
-				break;
-			}
-			default: break;
-			}
 		}
 		commit(a);
 		InvalidateRect(a.hwnd, nullptr, FALSE);
@@ -6120,16 +5884,16 @@ void onMouseMove(App & a, POINT pt, int mods) {	const Layout L = computeLayout([
 	if (hlisten != a.hoverListen) {
 		a.hoverListen = hlisten;
 		a.islPlateDirty = true;
-		RECT hint = { g_island.right - 360, g_island.top - 40, g_island.right, g_island.top - 2 };
+		RECT hint = { g_island.right - uiPx(360), g_island.top - uiPx(40), g_island.right, g_island.top - 2 };
 		UnionRect(&hint, &hint, &lr);
 		InvalidateRect(a.hwnd, &hint, FALSE);
 	}
 
-	const bool hkeys = !minimalView(a) && insideRect(shortcutRect(L),pt);
+	const bool hkeys = !minimalView(a) && insideRect(settingsRect(L),pt);
 	if (hkeys != a.hoverKeys) {
 		a.hoverKeys=hkeys;
 		a.footKey.reset();
-		RECT r=shortcutRect(L);
+		RECT r=settingsRect(L);
 		InvalidateRect(a.hwnd,&r,FALSE);
 	}
 	if (hb != a.hoverBand || hk != a.hoverKnob || hs != a.hoverOutSlider || hsl != a.hoverSlot ||
@@ -6212,7 +5976,7 @@ void onLButtonDown(App & a, POINT pt, int mods) {
 			State & s = a.model.state();
 			s.activeBand = clampi(s.activeBand, 0, std::max<int>(0, livePoints(s) - 1));
 			a.dragDynSlider = ds;
-			dynSliderApply(s.bands[s.activeBand], kKnobThreshold + ds, pt.y, (mods & MK_SHIFT) != 0);
+			dynSliderApply(s.bands[s.activeBand], ds, pt.y, (mods & MK_SHIFT) != 0);
 			SetCapture(a.hwnd);
 			commit(a);
 			refreshControls(a);
@@ -6396,11 +6160,10 @@ void onMouseWheel(App & a, POINT pt, int delta, int mods) {
 		if (pt.x >= sh.left && pt.x < sh.right && pt.y >= sh.top && pt.y < sh.bottom) return;
 	}
 
-	// No wheel on the strip: the output trim already follows this rule, and a wheel that
-	// silently bent a dynamic band while the pointer crossed it would be a trap.
-	if (a.dynWing.right > a.dynWing.left && dynSliderHit(a.dynWing, pt) >= 0) return;
-
+	// A dial owns its wheel. The rest of the floating UI shields the graph
+	// underneath, including the gaps between dynamic sliders.
 	const int hk = hitTestKnob(L, pt);
+	if (hk < 0 && insideRect(islandPaintBounds(a),pt)) return;
 	State & s = a.model.state();
 
 	// A knob under the pointer owns the wheel outright, and nothing below this
@@ -6446,26 +6209,6 @@ void onMouseWheel(App & a, POINT pt, int delta, int mods) {
 			                           (float)-kDbRange, (float)kDbRange);
 		} else if (hk == 2) {
 			s.bands[b].q = clampf((float)(s.bands[b].q * std::pow(1.12, notches * fine)), (float)kQMin, (float)kQMax);
-		} else {
-			// The dynamic row. Same feel as the others: a notch moves the value by the
-			// step the drag uses, times the shift fine factor.
-			Band & bd = s.bands[b];
-			switch (hk) {
-			case kKnobThreshold:
-				bd.dynThrDb = clampf(bd.dynThrDb + 0.5f * notches * fine,
-				                    (float)ezdyn::kThresholdMinDb, (float)ezdyn::kThresholdMaxDb);
-				break;
-			case kKnobRatio:
-				bd.dynRatio = clampf(bd.dynRatio + 0.05f * notches * fine, 0.0f, (float)ezdyn::kRatioMax);
-				break;
-			case kKnobAttack:
-				bd.dynAtkMs = clampf((float)(bd.dynAtkMs * std::pow(1.15, notches * fine)), 0.5f, 100.0f);
-				break;
-			case kKnobRelease:
-				bd.dynRelMs = clampf((float)(bd.dynRelMs * std::pow(1.15, notches * fine)), 20.0f, 2000.0f);
-				break;
-			default: break;
-			}
 		}
 		commit(a);
 		InvalidateRect(a.hwnd, nullptr, FALSE);
@@ -6518,17 +6261,192 @@ void onMouseWheel(App & a, POINT pt, int delta, int mods) {
 static bool isDragging(const App &a);
 void popupHide(App &a, const char *why);
 
-static void showShortcuts(App &a) {
-	if (a.shortcuts.configuring || isDragging(a) || a.listenHold) return;
-	a.shortcuts.edit(a.hwnd,iniPath());
-	a.footKey.reset();
+static float &knobParameter(Band &band, int index) {
+	return index==0 ? band.freq : index==1 ? band.gainDb : band.q;
+}
+
+static void positionValue(App &a) {
+	if (a.valueIndex<0) return;
+	if (!a.valueFont) {
+		a.valueFont = CreateFontW(-uiPx(14),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+			OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+		SendMessageW(a.valueEdit,WM_SETFONT,(WPARAM)a.valueFont,FALSE);
+	}
+	Layout l{};
+	l.panel = g_island;
+	KnobGeom k;
+	knobGeometry(l,a.valueIndex,k);
+	const RECT &v = k.value;
+	const int height = uiPx(19), inset = uiPx(3);
+	SetWindowPos(a.valueEdit,HWND_TOP,v.left+inset,(v.top+v.bottom-height)/2,v.right-v.left-2*inset,height,
+	             SWP_SHOWWINDOW|SWP_NOACTIVATE);
+}
+
+// Keep the plate and dynamic wing clear of Output. Fitting the controls to the
+// current window never changes the preferred size stored in the user's INI.
+static int scaleLimit(const App &a) {
+	RECT rc{};
+	if (!GetClientRect(a.hwnd,&rc) || rc.right<=0 || rc.bottom<=0) return 0;
+	constexpr int fullWidth = kIslandW + kDynWingW + kOutSliderW + kGraphSidePad + 2*kMargin + 4;
+	const int fitX = int(rc.right)*100/fullWidth;
+	// Keep the zero line clear when the plate overlays the lower half. The
+	// midpoint of [graph.top, graph.bottom] must be at least 8 px above it.
+	constexpr int fullHeight = 2*(kIslandH+kPlateGap+8) + kHeaderH + kFooterH +
+	                           kGraphTopPad - kGraphBotPad + 2*kMargin + kHeaderInset;
+	const int fitY = minimalView(a) ? fitX : int(rc.bottom)*100/fullHeight;
+	return std::max(75,std::min(fitX,fitY));
+}
+
+static void applyScale(App &a) {
+	const int limit = scaleLimit(a);
+	if (!limit) return;
+	const float next = std::min(a.shortcuts.scalePercent,limit) / 100.f;
+	const bool recolor = selectPalette(a.shortcuts.themeIndex);
+	if (recolor) {
+		// Spectrum gradients are cached by height. Rebuild even at the same
+		// size, and invalidate the native owner-drawn header buttons as well.
+		a.ink.a.clear();
+		RedrawWindow(a.hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+	}
+	if (g_uiScale != next || recolor) {
+		if (a.valueFont) {
+			SendMessageW(a.valueEdit,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),FALSE);
+			DeleteObject(a.valueFont);
+			a.valueFont = nullptr;
+		}
+		destroyLayers(a); // DIB sizes and colours can change without a window resize
+		if (g_uiScale != next) {
+			g_island = {};
+			a.dynWingW = 0;
+		}
+		g_uiScale = next;
+		a.hoverKnob = a.hoverMode = a.hoverSlot = a.hoverBand = -1;
+		a.hoverKeys = a.hoverListen = a.hoverBypass = a.hoverOutSlider = false;
+		if (minimalView(a)) {
+			RECT wr{};
+			if (GetWindowRect(a.hwnd,&wr) && wr.bottom-wr.top != minimalWindowH(a.hwnd))
+				SetWindowPos(a.hwnd,nullptr,0,0,wr.right-wr.left,minimalWindowH(a.hwnd),
+				             SWP_NOZORDER|SWP_NOMOVE|SWP_NOACTIVATE);
+		}
+	}
+	layoutChildren(a);
+	positionValue(a);
 	InvalidateRect(a.hwnd,nullptr,FALSE);
+}
+
+static void showSettings(App &a) {
+	if (a.shortcuts.configuring || isDragging(a) || a.listenHold) return;
+	a.shortcuts.edit(a.hwnd,iniPath(),scaleLimit(a));
+	a.footKey.reset();
+	applyScale(a);
 }
 
 static void showEditNotice(App &a, const std::string &text) {
 	a.editNotice=text;
 	SetTimer(a.hwnd,kTimerEditNotice,1500,nullptr);
 	InvalidateRect(a.hwnd,nullptr,FALSE);
+}
+
+static void beginValue(App &a, int index);
+
+// Only the finished edit enters history. Losing focus accepts valid input and
+// discards an invalid draft. Enter and Tab keep invalid text selected for repair.
+static bool finishValue(App &a, bool accept, bool leaving=false) {
+	const int index = a.valueIndex;
+	if (index < 0) return true;
+	State &s = a.model.state();
+	const int b = selIndex(s);
+	wchar_t text[64]{};
+	GetWindowTextW(a.valueEdit,text,64);
+	if (accept && hasSelection(s) && a.valueInitial != text) {
+		float parsed = 0;
+		if (!parseKnobValue(index,text,parsed)) {
+			if (!leaving) {
+				a.valueInvalid = true;
+				InvalidateRect(a.valueEdit,nullptr,FALSE);
+				invalidateIslandPaint(a);
+				SendMessageW(a.valueEdit,EM_SETSEL,0,-1);
+				wchar_t hint[64];
+				if (index==0) std::swprintf(hint,64,L"Frequency  %.0f to %.0f Hz",kFMin,kFMax);
+				else if (index==1) std::swprintf(hint,64,L"Gain  -%.0f to +%.0f dB",kDbRange,kDbRange);
+				else std::swprintf(hint,64,L"Q  %g to %g",kQMin,kQMax);
+				showEditNotice(a,pfc::detail::wideToUtf8(hint));
+				return false;
+			}
+		} else {
+			float &parameter = knobParameter(s.bands[b],index);
+			if (parameter != parsed) {
+				parameter = parsed;
+				if (index==0) {
+					a.edits.selection = 0;
+					s.activeBand = pointResort(s,b);
+				}
+				commit(a);
+				a.cacheValid = a.curveValid = a.patchValid = a.patchPrimed = false;
+				++a.curveDropped;
+			}
+		}
+	}
+	a.valueIndex = -1;
+	a.valueInvalid = false;
+	a.editNotice.clear();
+	if (!leaving && GetFocus()==a.valueEdit) SetFocus(a.hwnd);
+	ShowWindow(a.valueEdit,SW_HIDE);
+	invalidateIslandPaint(a);
+	placeIsland(a);
+	InvalidateRect(a.hwnd,nullptr,FALSE);
+	return true;
+}
+
+static LRESULT CALLBACK valueProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+	App &a = app();
+	if (msg==WM_KEYDOWN && a.valueIndex>=0) {
+		if (wp==VK_RETURN || wp==VK_ESCAPE || wp==VK_TAB) {
+			const int index = a.valueIndex;
+			if (finishValue(a,wp!=VK_ESCAPE) && wp==VK_TAB) {
+				const int delta = GetKeyState(VK_SHIFT)<0 ? -1 : 1;
+				beginValue(a,(index+kKnobCount+delta)%kKnobCount);
+			}
+			return 0;
+		}
+		if (wp=='A' && GetKeyState(VK_CONTROL)<0) {
+			SendMessageW(h,EM_SETSEL,0,-1);
+			return 0;
+		}
+	}
+	if (msg==WM_CHAR && (wp==VK_ESCAPE || wp==VK_RETURN || wp==VK_TAB || wp==1)) return 0;
+	if (msg==WM_MOUSEWHEEL) return 0;
+	if (msg==WM_KILLFOCUS) {
+		const LRESULT result = CallWindowProcW(a.editProc,h,msg,wp,lp);
+		finishValue(a,true,true);
+		return result;
+	}
+	return CallWindowProcW(a.editProc,h,msg,wp,lp);
+}
+
+static void beginValue(App &a, int index) {
+	State &s = a.model.state();
+	if (!hasSelection(s) || isDragging(a) || !islandShown(a)) return;
+	if (!a.valueEdit) {
+		a.valueEdit = CreateWindowExW(0,L"EDIT",L"",WS_CHILD|ES_CENTER|ES_AUTOHSCROLL,
+			0,0,1,1,a.hwnd,(HMENU)2002,GetModuleHandleW(nullptr),nullptr);
+		if (!a.valueEdit) return;
+		a.editProc = (WNDPROC)SetWindowLongPtrW(a.valueEdit,GWLP_WNDPROC,(LONG_PTR)valueProc);
+		SendMessageW(a.valueEdit,EM_SETLIMITTEXT,63,0);
+	}
+	const float parameter = knobParameter(s.bands[selIndex(s)],index);
+	// Shortest fixed-point representation that round-trips the stored float.
+	char value[64]{};
+	const auto number = std::to_chars(value,value+sizeof(value),parameter,std::chars_format::fixed);
+	if (number.ec != std::errc{}) return;
+	a.valueIndex = index;
+	a.valueInvalid = false;
+	a.valueInitial.assign(value,number.ptr);
+	SetWindowTextW(a.valueEdit,a.valueInitial.c_str());
+	positionValue(a);
+	SetFocus(a.valueEdit);
+	SendMessageW(a.valueEdit,EM_SETSEL,0,-1);
+	invalidateIslandPaint(a);
 }
 
 static void runAction(App &a, Action action, bool repeated) {
@@ -6541,11 +6459,16 @@ static void runAction(App &a, Action action, bool repeated) {
 		switchSlot(a,int(action));
 		return;
 	}
-	if (action == Action::Settings) { showShortcuts(a); return; }
+	if (action == Action::Settings) { showSettings(a); return; }
 	if (minimalView(a)) return;
 	State &s = a.model.state();
-	if (action == Action::Undo) {
-		if (!a.edits.undo()) { showEditNotice(a,"Nothing to undo"); return; }
+	const bool replay = action == Action::Undo || action == Action::Redo;
+	if (replay) {
+		const bool redo = action == Action::Redo;
+		if (!(redo ? a.edits.redo() : a.edits.undo())) {
+			showEditNotice(a,redo ? "Nothing to redo" : "Nothing to undo");
+			return;
+		}
 		const auto &previous = a.edits.last;
 		if (previous.slot != a.activeSlot) {
 			a.slotSet.slots[a.activeSlot] = s;
@@ -6553,6 +6476,7 @@ static void runAction(App &a, Action action, bool repeated) {
 		}
 		if (s.analysisOn != previous.state.analysisOn && a.btnSpectrum) InvalidateRect(a.btnSpectrum,nullptr,FALSE);
 		s = previous.state;
+		a.savedFiles[a.activeSlot] = previous.file;
 		a.meterStructureRev = 0xFFFFFFFFu;
 	} else if (action == Action::Paste) {
 		if (!a.edits.copied) { showEditNotice(a,"No points copied"); return; }
@@ -6588,7 +6512,8 @@ static void runAction(App &a, Action action, bool repeated) {
 	}
 	if (action == Action::Paste)
 		showEditNotice(a,"Pasted "+std::to_string(a.edits.copied)+(a.edits.copied==1 ? " point" : " points"));
-	if (action == Action::Undo) showEditNotice(a,"Undo   /   Slot "+std::string(1,char('A'+a.activeSlot)));
+	if (replay) showEditNotice(a, std::string(action == Action::Redo ? "Redo" : "Undo") +
+	                           "   /   Slot " + char('A'+a.activeSlot));
 	if (action == Action::Next || action == Action::SelectAll) a.edits.last.state.activeBand = s.activeBand;
 	else commit(a);
 	refreshControls(a);
@@ -6683,14 +6608,14 @@ int popupRowCount(HWND h) {
 	RECT rc;
 	if (!h || !GetClientRect(h, &rc)) return 0;
 	const int inner = (int)(rc.bottom - rc.top) - 2 * kPopupBorder;
-	return inner > 0 ? inner / kPopupItemH : 0;
+	return inner > 0 ? inner / uiPx(kPopupItemH) : 0;
 }
 
 //! Row under a point, in client pixels, given the first visible row. -1 for the
 //! border, the slack at the bottom, or anything outside.
 int popupRowAt(int firstVisible, int rows, POINT pt) {
 	if (pt.y < kPopupBorder) return -1;
-	const int i = (pt.y - kPopupBorder) / kPopupItemH;
+	const int i = (pt.y - kPopupBorder) / uiPx(kPopupItemH);
 	if (i < 0 || i >= rows) return -1;
 	return firstVisible + i;
 }
@@ -6780,14 +6705,14 @@ int popupWidth(const std::vector<PopupItem> & items, int fieldW) {
 		{
 			Graphics g(dc);
 			FontFamily ff(L"Segoe UI");
-			Font f(&ff, 13.0f, FontStyleRegular, UnitPixel);
+			Font f(&ff, ui(13.0f), FontStyleRegular, UnitPixel);
 			for (const PopupItem & it : items) {
 				RectF m;
 				if (g.MeasureString(it.text.c_str(), -1, &f, PointF(0.f, 0.f), &m) != Ok) continue;
 				// A glyph takes the same 28 px the field gives it, plus the padding on
 				// both sides, so a row never has its text pushed into the border.
-				const int glyph = (it.glyph >= 0) ? 28 : 0;
-				const int need = (int)m.Width + glyph + 2 * kPopupPadX + 2 * kPopupBorder + 6;
+				const int glyph = (it.glyph >= 0) ? uiPx(28) : 0;
+				const int need = (int)m.Width + glyph + 2 * uiPx(kPopupPadX) + 2 * kPopupBorder + 6;
 				if (need > w) w = need;
 			}
 		}
@@ -6809,7 +6734,7 @@ void paintPopup(Graphics & g, App & a) {
 	g.FillRectangle(&bg, 0, 0, w, h);
 
 	FontFamily ff(L"Segoe UI");
-	Font f(&ff, 13.0f, FontStyleRegular, UnitPixel);
+	Font f(&ff, ui(13.0f), FontStyleRegular, UnitPixel);
 	StringFormat sf;
 	sf.SetLineAlignment(StringAlignmentCenter);
 	sf.SetFormatFlags(StringFormatFlagsNoWrap);
@@ -6818,7 +6743,7 @@ void paintPopup(Graphics & g, App & a) {
 	for (int i = 0; i < rows; ++i) {
 		const int idx = a.popupTop + i;
 		if (idx >= (int)a.popupItems.size()) break;
-		const int top = kPopupBorder + i * kPopupItemH;
+		const int top = kPopupBorder + i * uiPx(kPopupItemH);
 		const PopupItem & it = a.popupItems[(size_t)idx];
 		// A heading is not an entry: dimmed, never the hot row, never picked.
 		const bool heading = it.heading;
@@ -6831,20 +6756,20 @@ void paintPopup(Graphics & g, App & a) {
 			const SmoothingMode saved = g.GetSmoothingMode();
 			g.SetSmoothingMode(SmoothingModeNone);
 			SolidBrush back(kAccent);
-			g.FillRectangle(&back, kPopupBorder, top, w - 2 * kPopupBorder, kPopupItemH);
+			g.FillRectangle(&back, kPopupBorder, top, w - 2 * kPopupBorder, uiPx(kPopupItemH));
 			g.SetSmoothingMode(saved);
 		}
 		SolidBrush fg(hot ? kCtrlHotText : (heading ? kAccentMuted : kAccent));
-		int textLeft = kPopupBorder + kPopupPadX;
+		int textLeft = kPopupBorder + uiPx(kPopupPadX);
 		if (it.glyph >= 0) {
 			// The shape's own response, at the same 20 px and 1.9 px stroke the field
 			// uses, so the row and the closed field show the same curve.
-			const Color gc = hot ? kCtrlHotText : Color(255, 196, 152, 44);
-			paintShapeGlyph(g, textLeft + 1, top + (kPopupItemH - 20) / 2, 20, it.glyph, gc, 1.9f);
-			textLeft += 28;
+			const Color gc = hot ? kCtrlHotText : blend(kCtrlBg,kAccent,80);
+			paintShapeGlyph(g, textLeft + 1, top + (uiPx(kPopupItemH) - uiPx(20)) / 2, uiPx(20), it.glyph, gc, ui(1.9f));
+			textLeft += uiPx(28);
 		}
 		const RectF tr((REAL)textLeft, (REAL)top,
-		               (REAL)(w - textLeft - kPopupPadX), (REAL)kPopupItemH);
+		               (REAL)(w - textLeft - uiPx(kPopupPadX)), (REAL)uiPx(kPopupItemH));
 		g.DrawString(it.text.c_str(), -1, &f, tr, &sf, &fg);
 	}
 
@@ -6869,7 +6794,7 @@ void popupShow(App & a, std::vector<PopupItem> items, int field, const RECT & an
 	const int fieldW = (int)(anchorScreen.right - anchorScreen.left);
 	int w = popupWidth(a.popupItems, fieldW);
 	int rows = (int)a.popupItems.size();
-	int h = rows * kPopupItemH + 2 * kPopupBorder;
+	int h = rows * uiPx(kPopupItemH) + 2 * kPopupBorder;
 
 	// Kept inside the monitor's work area. A list that hangs off the bottom of the
 	// screen is a list the user cannot finish reading; one that hangs off the right
@@ -6882,9 +6807,9 @@ void popupShow(App & a, std::vector<PopupItem> items, int field, const RECT & an
 	const int workH = (int)(work.bottom - work.top) - 2 * kPopupScreenPad;
 	if (w > workW) w = workW;
 	if (h > workH) {
-		rows = (workH - 2 * kPopupBorder) / kPopupItemH;
+		rows = (workH - 2 * kPopupBorder) / uiPx(kPopupItemH);
 		if (rows < 1) rows = 1;
-		h = rows * kPopupItemH + 2 * kPopupBorder;
+		h = rows * uiPx(kPopupItemH) + 2 * kPopupBorder;
 	}
 
 	int x = (int)anchorScreen.left;
@@ -6912,7 +6837,7 @@ void popupShow(App & a, std::vector<PopupItem> items, int field, const RECT & an
 	// has exactly one clock (the island slide uses the same tick).
 	a.popupX = x; a.popupY = y; a.popupW = w;
 	a.popupHTarget = h;
-	a.popupHNow = 2 * kPopupBorder + kPopupItemH;   // one row to start with
+	a.popupHNow = 2 * kPopupBorder + uiPx(kPopupItemH);   // one row to start with
 	// Which way it grows: the placement above chose either directly below the field
 	// (y == its bottom + 2) or above it. Comparing y + h against the field's bottom edge
 	// instead - as the first version did - made EVERY list report "opened above" and grow
@@ -6948,8 +6873,8 @@ void popupShow(App & a, std::vector<PopupItem> items, int field, const RECT & an
 	for (int i = 0; i < rows; ++i) {
 		const int idx = a.popupTop + i;
 		if (idx >= (int)a.popupItems.size()) break;
-		const int top = kPopupBorder + i * kPopupItemH;
-		logLine("ui: popup row %d y %d..%d  '%s'", idx, top, top + kPopupItemH,
+		const int top = kPopupBorder + i * uiPx(kPopupItemH);
+		logLine("ui: popup row %d y %d..%d  '%s'", idx, top, top + uiPx(kPopupItemH),
 		        pfc::detail::wideToUtf8(a.popupItems[(size_t)idx].text.c_str()).c_str());
 	}
 	InvalidateRect(a.popup, nullptr, FALSE);
@@ -7302,21 +7227,17 @@ std::vector<PopupItem> presetMenu(App & a) {
 
 //! The row that names the loaded preset, or 0 for "<current>".
 //!
-//! Matched by NAME, not by index: the list is rebuilt from the presets folder, so an index
-//! does not survive a save or a delete. A saved preset wins over a factory preset of the
-//! same name - Delete refuses factory entries, and stopping at the first match made Delete
-//! a no-op on a preset the user had just created.
+//! Both groups can contain a legacy "Flat". Only the saved group uses a
+//! file identity. State::name may be shortened or come from an older file.
 int presetMenuRow(App & a, const std::vector<PopupItem> & items) {
-	if (!a.model.state().name[0]) return 0;
-	const pfc::stringcvt::string_wide_from_utf8 want(a.model.state().name);
-	int factoryMatch = -1;
-	for (size_t i = 1; i < items.size(); ++i) {
-		if (items[i].heading || items[i].value == -1) continue;
-		if (items[i].text != want.get_ptr()) continue;
-		if (items[i].value & 0x40000000) { if (factoryMatch < 0) factoryMatch = (int)i; }
-		else return (int)i;
+	const bool saved=!a.savedFile().empty();
+	const auto label=pfc::detail::utf8ToWide(saved ? a.savedFile().c_str() : a.model.state().name);
+	for (size_t i=1; i<items.size(); ++i) {
+		const auto &row=items[i];
+		if (row.heading || row.value==-1 || row.text!=label) continue;
+		if (saved == ((row.value & 0x40000000)==0)) return int(i);
 	}
-	return factoryMatch >= 0 ? factoryMatch : 0;
+	return 0;
 }
 
 //! A preset was picked: load it.
@@ -7324,8 +7245,18 @@ void presetPick(int value) {
 	App & a = app();
 	if (value == -1) return;   // "<current>": nothing to load
 	State s;
-	if (value & 0x40000000) factoryPresetLoad((t_size)(value & 0x3FFFFFFF), s);
-	else if (!a.presets.load((t_size)value, s)) return;
+	auto &file=a.savedFiles[a.activeSlot];
+	if (value & 0x40000000) {
+		factoryPresetLoad((t_size)(value & 0x3FFFFFFF), s);
+		file.clear();
+	} else {
+		if (!a.presets.load((t_size)value,s)) {
+			showEditNotice(a,"Cannot open preset. Check the file.");
+			return;
+		}
+		file=a.presets.names()[value].get_ptr();
+	}
+	a.editNotice.clear();
 	applyState(a, s);
 	logLine("ui: preset loaded '%s' (%d points)", (const char *)s.name, (int)s.pointCount);
 	logLine("ui: preset name '%s'", (const char *)a.model.state().name);
@@ -7355,8 +7286,8 @@ bool paintedControlClick(App & a, POINT pt) {
 	}
 	RECT rc; GetClientRect(a.hwnd, &rc);
 	const Layout L = computeLayout(rc);
-	if (!minimalView(a) && insideRect(shortcutRect(L),pt)) {
-		showShortcuts(a);
+	if (!minimalView(a) && insideRect(settingsRect(L),pt)) {
+		showSettings(a);
 		return true;
 	}
 	const HeaderGeom hg = headerGeometry(L);
@@ -7443,7 +7374,10 @@ void invalidateIsland(App & a, const RECT & was, const RECT & now) {
 		if (u.right <= u.left) u = was;
 		else UnionRect(&u, &u, &was);
 	}
-	if (u.right > u.left && u.bottom > u.top) InvalidateRect(a.hwnd, &u, FALSE);
+	if (u.right > u.left && u.bottom > u.top) {
+		if (!EqualRect(&was,&now)) InflateRect(&u,2*uiPx(tickHalfWidth),0);
+		InvalidateRect(a.hwnd, &u, FALSE);
+	}
 }
 
 //! The rectangle the island's painter may touch: the plate and, when it is open, the wing.
@@ -7531,7 +7465,7 @@ static void paintPlateLayer(App & a, HDC dc) {
 	// The plate keeps painting one 404 px wide surface, so every control rectangle inside it
 	// stays the constant it is written as.
 	Layout local = {};
-	local.panel = RECT{ 0, 0, kIslandW, kIslandH };
+	local.panel = RECT{ 0, 0, uiPx(kIslandW), uiPx(kIslandH) };
 	drawPanel(g, a, local);
 }
 
@@ -7562,7 +7496,7 @@ void renderIslandLayers(App & a) {
 		if (!a.islPlateDc) {
 			void * bits = nullptr;
 			a.islPlateDc = CreateCompatibleDC(a.frameDc);
-			a.islPlateBmp = makeDib(a.frameDc, kIslandW, kIslandH, &bits);
+			a.islPlateBmp = makeDib(a.frameDc, uiPx(kIslandW), uiPx(kIslandH), &bits);
 			if (!a.islPlateDc || !a.islPlateBmp) {
 				if (a.islPlateDc) { DeleteDC(a.islPlateDc); a.islPlateDc = nullptr; }
 				if (a.islPlateBmp) { DeleteObject(a.islPlateBmp); a.islPlateBmp = nullptr; }
@@ -7583,7 +7517,7 @@ void renderIslandLayers(App & a) {
 			if (!a.islWingDc) {
 				void * bits = nullptr;
 				a.islWingDc = CreateCompatibleDC(a.frameDc);
-				a.islWingBmp = makeDib(a.frameDc, kDynWingW, kIslandH, &bits);
+				a.islWingBmp = makeDib(a.frameDc, uiPx(kDynWingW), uiPx(kIslandH), &bits);
 				if (!a.islWingDc || !a.islWingBmp) {
 					if (a.islWingDc) { DeleteDC(a.islWingDc); a.islWingDc = nullptr; }
 					if (a.islWingBmp) { DeleteObject(a.islWingBmp); a.islWingBmp = nullptr; }
@@ -7591,7 +7525,7 @@ void renderIslandLayers(App & a) {
 				}
 				a.islWingOld = SelectObject(a.islWingDc, a.islWingBmp);
 			}
-			paintWingLayer(a, a.islWingDc, wingW, std::min(wingH, kIslandH));
+			paintWingLayer(a, a.islWingDc, wingW, std::min(wingH, uiPx(kIslandH)));
 			a.islWingDirty = false;
 			a.islWingBuiltW = wingW;
 		}
@@ -7618,7 +7552,7 @@ RECT dynLiveRect(const App & a) {
 	r.left   = (LONG)(a.dynWing.left + col.left);
 	r.top    = (LONG)(a.dynWing.top + t.top);
 	r.right  = (LONG)(a.dynWing.left + col.right);
-	r.bottom = (LONG)(a.dynWing.top + t.bottom + 16);
+	r.bottom = (LONG)(a.dynWing.top + t.bottom + uiPx(19));
 	return r;
 }
 
@@ -7662,7 +7596,7 @@ static void drawDynStripLive(App & a, const RECT & clip) {
 	paintDynBars(g, a, bi, b, t, col, bandColor(bi));
 	{
 		FontFamily ff(L"Segoe UI");
-		Font fLabel(&ff, 10.0f, FontStyleRegular, UnitPixel);
+		Font fLabel(&ff, ui(10.0f), FontStyleRegular, UnitPixel);
 		paintDynThrLabel(g, a, bi, t, col, fLabel);
 	}
 	g.TranslateTransform((REAL)-a.dynWing.left, (REAL)-a.dynWing.top);
@@ -7729,6 +7663,13 @@ void toggleBandDynamic(App & a, int index) {
 bool onIslandControlClick(App & a, POINT pt) {
 	if (!islandShown(a) || g_island.right <= g_island.left) return false;
 	if (!insideRect(g_island, pt)) return false;
+	Layout l{};
+	l.panel = g_island;
+	const int index = hitTestKnob(l,pt,true);
+	if (index>=0) {
+		beginValue(a,index);
+		return true;
+	}
 	const POINT ip{ pt.x - g_island.left, pt.y - g_island.top };
 
 	const RECT cr = islandCloseRect();
@@ -7833,8 +7774,8 @@ void placeWing(App & a) {
 	const RECT was = a.dynWing;
 	if (g_island.right > g_island.left && a.dynWingW > 0) {
 		RECT rc; GetClientRect(a.hwnd, &rc);
-		const int roomRight = (int)rc.right - 8 - (int)g_island.right;
-		if (roomRight >= a.dynWingW || g_island.left - 8 < a.dynWingW) {
+		const int roomRight = (int)computeLayout(rc).graph.right - (int)g_island.right;
+		if (roomRight >= std::max(a.dynWingW,a.dynWingTargetW) || g_island.left-uiPx(kMargin) < a.dynWingW) {
 			a.dynWing = RECT{ g_island.right, g_island.top, g_island.right + a.dynWingW, g_island.bottom };
 		} else {
 			a.dynWing = RECT{ g_island.left - a.dynWingW, g_island.top, g_island.left, g_island.bottom };
@@ -7842,19 +7783,13 @@ void placeWing(App & a) {
 	} else {
 		a.dynWing = RECT{ 0, 0, 0, 0 };
 	}
-	RECT u = was;
-	if (u.right <= u.left) u = a.dynWing;
-	else if (a.dynWing.right > a.dynWing.left) UnionRect(&u, &u, &a.dynWing);
-	if (u.right > u.left && u.bottom > u.top) InvalidateRect(a.hwnd, &u, FALSE);
+	invalidateIsland(a,was,a.dynWing);
 	logWing(a);
 }
 
 //! Works out where the island should sit, and starts the slide towards it.
 //!
-//! Docked to the bottom edge, sliding along with the selected point's x. It used to hover
-//! above (or below) the point itself, which read well on an empty graph and badly on a
-//! real one: the plate covered the curve around the point being edited, which is the one
-//! part of the graph the user is looking at.
+//! Floats over the lower plot just above the footer. Only x follows the point.
 void placeIsland(App & a) {
 	const State & s = a.model.state();
 	RECT rc; GetClientRect(a.hwnd, &rc);
@@ -7864,12 +7799,7 @@ void placeIsland(App & a) {
 	if (islandShown(a) && hasSelection(s)) {
 		const Band & b = s.bands[selIndex(s)];
 		const int nx = (int)freqToX(clampf(b.freq, (float)kFMin, (float)kFMax), L.graph);
-		// Fixed vertically, just above the status line, so it never trades places with the
-		// curve; only x follows the point.
-		// The plate keeps its size; the dynamic controls live in a wing that opens to its
-		// RIGHT. Opening sideways rather than downward leaves the curve above the plate
-		// untouched, which is the same reason the plate itself is docked to the bottom.
-		const int want = (b.dynOn && b.enabled) ? kDynWingW : 0;
+		const int want = (b.dynOn && b.enabled) ? uiPx(kDynWingW) : 0;
 		// Logged on change only. "The wing is missing" has two causes that look identical
 		// from outside - the plate never asked for one, or the animation never ran - and
 		// this line is the one that tells them apart.
@@ -7878,10 +7808,17 @@ void placeIsland(App & a) {
 			        want, selIndex(s), (int)b.dynOn, (int)b.enabled);
 		}
 		a.dynWingTargetW = want;
-		const int y = (int)L.footer.top - kIslandH - 8;
-		int x = nx - kIslandW / 2;
-		x = clampi(x, 8, (int)std::max<int>(8, (int)rc.right - kIslandW - 8));
-		target = RECT{ x, y, x + kIslandW, y + kIslandH };
+		const int y = (int)L.footer.top - uiPx(kIslandH) - uiPx(kPlateGap);
+		const int left = uiPx(kMargin), right = (int)L.graph.right - uiPx(kIslandW);
+		int x = clampi(nx - uiPx(kIslandW)/2, left, right);
+		// Reserve space before the wing opens. A slide across a gap with no
+		// usable side would briefly put a slider outside the window.
+		const int wing = std::max(a.dynWingW,want);
+		if (x + wing > right && x - wing < left)
+			x = (x-left < right-x) ? right-wing : left+wing;
+		if (a.islandX < left || a.islandX > right ||
+		    (wing && right-left < wing*2 && a.islandX != x)) a.islandX = x;
+		target = RECT{ x, y, x + uiPx(kIslandW), y + uiPx(kIslandH) };
 	} else {
 		// No plate, no wing: they are one picture. Leaving the width behind made the next
 		// plate wear a full-size wing for the moment before the switch was read.
@@ -7905,13 +7842,18 @@ void placeIsland(App & a) {
 
 	RECT now = { 0, 0, 0, 0 };
 	if (target.right > target.left) {
-		const int y = (int)L.footer.top - kIslandH - 8;
-		now = RECT{ a.islandX, y, a.islandX + kIslandW, y + kIslandH };
+		now = target;
+		OffsetRect(&now,a.islandX-target.left,0);
 	}
 	a.islandSliding = (now.right > now.left) && (a.islandX != a.islandTargetX);
 	a.dynWingGrowing = (now.right > now.left) && (a.dynWingW != a.dynWingTargetW);
 
 	g_island = now;
+	if (wasUp != (now.right > now.left)) {
+		a.cacheValid = a.curveValid = a.patchValid = a.patchPrimed = false;
+		++a.curveDropped;
+		InvalidateRect(a.hwnd,nullptr,FALSE);
+	}
 	invalidateIsland(a, was, now);
 	placeWing(a);
 
@@ -7932,7 +7874,7 @@ void placeIsland(App & a) {
 //! this tick rate - fast enough to read as movement, slow enough that the eye can follow
 //! it. No new timer and no thread: the analyser's repaint tick already exists.
 void islandTick(App & a) {
-	if (!a.islandSliding || g_island.right <= g_island.left) return;
+	if (a.valueIndex>=0 || !a.islandSliding || g_island.right <= g_island.left) return;
 	const int dx = a.islandTargetX - a.islandX;
 	if (std::abs(dx) <= 1) {
 		a.islandX = a.islandTargetX;
@@ -7951,7 +7893,7 @@ void islandTick(App & a) {
 	}
 	const RECT was = g_island;
 	g_island.left = a.islandX;
-	g_island.right = a.islandX + kIslandW;
+	g_island.right = a.islandX + uiPx(kIslandW);
 	invalidateIsland(a, was, g_island);
 	// The wing rides with the plate. It used to be left where it was, so a band whose
 	// point slid along the graph dragged its plate out from under a wing that stayed put.
@@ -8308,7 +8250,7 @@ static void runTick(App & a) {
 		// genuinely stale backdrop still asks for the fast rate, because that one also
 		// means the window is being resized or re-created.
 		const bool busy = dragging || a.dirty || counting || !a.cacheValid ||
-		                  a.islandSliding || a.dynWingGrowing || a.popupAnimating || recentInput;
+		                  (a.islandSliding && a.valueIndex<0) || a.dynWingGrowing || a.popupAnimating || recentInput;
 		// Not "the picture is off": a hidden spectrum still runs while a band is dynamic,
 		// and the timer has to keep the analyser pace for it.
 		const bool quiet = !analyserWanted(a) || a.spectrum.silentMs() > kSpectrumQuietMs;
@@ -8319,6 +8261,28 @@ static void runTick(App & a) {
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	App & a = app();
+	if (a.valueIndex>=0) {
+		switch (msg) {
+		case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_RBUTTONDOWN:
+		case WM_CLOSE:
+			finishValue(a,true);
+			break;
+		case WM_HOTKEY: case WM_MOUSEWHEEL: case WM_KEYDOWN: return 0;
+		case WM_CTLCOLOREDIT:
+			return (LRESULT)controlBackground((HDC)wp,kCtrlBg,a.valueInvalid ? kLiveOff : kAccent);
+		case WM_COMMAND:
+			if ((HWND)lp==a.valueEdit) {
+				if (HIWORD(wp)==EN_CHANGE && a.valueInvalid) {
+					a.valueInvalid=false;
+					a.editNotice.clear();
+					invalidateIslandPaint(a);
+					InvalidateRect(a.hwnd,nullptr,FALSE);
+				}
+				return 0;
+			}
+			break;
+		}
+	}
 
 	// Anything the user does can change the cached static layers; only the
 	// analyser is allowed to move without invalidating them. One switch here is
@@ -8363,9 +8327,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	}
 
 	switch (msg) {
+	case WM_SETCURSOR:
+		if (LOWORD(lp)==HTCLIENT && (HWND)wp==hwnd && !IsRectEmpty(&g_island)) {
+			POINT pt{};
+			Layout l{};
+			l.panel = g_island;
+			if (GetCursorPos(&pt) && ScreenToClient(hwnd,&pt) && hitTestKnob(l,pt,true)>=0) {
+				SetCursor(LoadCursorW(nullptr,MAKEINTRESOURCEW(32513)));
+				return TRUE;
+			}
+		}
+		break;
 	case WM_CREATE:
 		a.hwnd = hwnd;
 		a.shortcuts.start(hwnd,iniPath());
+		selectPalette(a.shortcuts.themeIndex);
 		applyDarkTitleBar(hwnd);
 		createControls(a);
 		createPopup(a);    // last: it is owned by this window and never inside it
@@ -8389,8 +8365,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		// The list is anchored in screen pixels to a field inside the island: a resize
 		// moves that field, so the list cannot survive it.
 		popupHide(a, "resize");
-		layoutChildren(a);
-		InvalidateRect(hwnd, nullptr, FALSE);
+		if (wp != SIZE_MINIMIZED) applyScale(a);
 		// Re-log: the geometry in the log must describe the window that exists now,
 		// not the one that existed at startup. See logLayout.
 		//
@@ -8413,6 +8388,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	//
 	// ptMinTrackSize is in WINDOW pixels, not client pixels, which is why the
 	// constants are not the client widths the header geometry works in.
+	case WM_DPICHANGED: {
+		const RECT &r = *reinterpret_cast<const RECT *>(lp);
+		SetWindowPos(hwnd,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_NOZORDER);
+		return 0;
+	}
 	case WM_GETMINMAXINFO: {
 		MINMAXINFO * mmi = (MINMAXINFO *)lp;
 		if (mmi) {
@@ -8507,6 +8487,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		return 0;
 
 	case WM_MOUSELEAVE:
+		a.islPlateDirty=true;
 		if (a.hoverKeys) { a.hoverKeys=false; a.footKey.reset(); InvalidateRect(hwnd,nullptr,FALSE); }
 		if (a.hoverBand != -1 || a.hoverKnob != -1 || a.hoverMode != -1 || a.hoverBypass) {
 			a.hoverBand = -1; a.hoverKnob = -1; a.hoverMode = -1; a.hoverBypass = false;
@@ -8679,6 +8660,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 		return 0;
 
 	case WM_DESTROY:
+		a.valueIndex = -1;
+		if (a.valueFont) { DeleteObject(a.valueFont); a.valueFont=nullptr; }
+		a.valueEdit = nullptr;
 		a.shortcuts.stop(hwnd);
 		// A closed window must not leave the chain soloed: write the playing config back
 		// before the surfaces it is built from go away.
@@ -8750,6 +8734,48 @@ bool ensureClass() {
 // ===========================================================================
 namespace ezeq_ui {
 
+// Preset and state binary formats stay unchanged. Persist UI bindings
+// separately. A missing, ambiguous or stale binding requires an explicit pick.
+// Profile strings can lose Unicode on systems with an ANSI INI file.
+// Profile structs keep the original UTF-16 bytes and include a checksum.
+using PresetFilename = wchar_t[256];
+static void rememberPresetFiles(const App &a) {
+	const auto ini=iniPath();
+	for (int i=0;!ini.empty() && i<kSlotCount;++i) {
+		const wchar_t key[]={wchar_t(L'A'+i),0};
+		const auto stem=pfc::detail::utf8ToWide(a.savedFiles[i].c_str());
+		PresetFilename file{};
+		if (!stem.empty() && stem.size()<_countof(file)) {
+			std::copy(stem.begin(),stem.end(),file);
+			if (WritePrivateProfileStructW(L"SavedPresets",key,file,sizeof(file),ini.c_str())) continue;
+		}
+		WritePrivateProfileStringW(L"SavedPresets",key,nullptr,ini.c_str());
+	}
+}
+
+static void restorePresetFiles(App &a) {
+	const auto ini=iniPath();
+	bool scanned=false;
+	for (int i=0;i<kSlotCount;++i) {
+		a.savedFiles[i].clear();
+		const State &state=a.slotSet.slots[i];
+		if (!state.name[0] || ini.empty()) continue;
+		PresetFilename file{};
+		const wchar_t key[]={wchar_t(L'A'+i),0};
+		if (!GetPrivateProfileStructW(L"SavedPresets",key,file,sizeof(file),ini.c_str()) ||
+		    file[_countof(file)-1] || !file[0]) continue;
+		const auto stem=pfc::detail::wideToUtf8(file);
+		if (PresetStore::isFactory(stem)) continue;
+		if (!scanned) { a.presets.refresh(); scanned=true; }
+		const auto idx=a.presets.find(stem);
+		if (idx==a.presets.count() || stem!=a.presets.names()[idx].get_ptr()) continue;
+		State display{};
+		PresetStore::label(display,stem);
+		if (std::strncmp(display.name,state.name,sizeof(state.name))==0)
+			a.savedFiles[i]=stem;
+	}
+}
+
 void openWindow(const ezeq::SlotSet & initial) {
 	ensureGdiplus();
 	if (!ensureClass()) return;
@@ -8765,7 +8791,8 @@ void openWindow(const ezeq::SlotSet & initial) {
 		if (a.slotSet.activeSlot < 0 || a.slotSet.activeSlot >= kSlotCount) a.slotSet.activeSlot = 0;
 		a.activeSlot = a.slotSet.activeSlot;
 		a.model.state() = a.slotSet.slots[a.activeSlot];
-		a.edits.reset(a.model.state(), a.activeSlot);
+		restorePresetFiles(a);
+		a.edits.reset(a.model.state(), a.activeSlot, a.savedFile());
 		a.srate = apoStatus().sampleRate.load(std::memory_order_relaxed);
 
 		// Loaded BEFORE the window exists, not after.
@@ -8841,6 +8868,14 @@ bool pumpMessages() {
 	MSG msg;
 	while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
 		if (msg.message == WM_QUIT) return false;
+		// Editing text owns navigation, clipboard and Delete. The dialog manager
+		// and configurable EQ shortcuts must never consume these keystrokes.
+		if (msg.hwnd && msg.hwnd==app().valueEdit && msg.message>=WM_KEYFIRST && msg.message<=WM_KEYLAST) {
+			if (msg.message!=WM_KEYDOWN || (msg.wParam!=VK_TAB && msg.wParam!=VK_RETURN && msg.wParam!=VK_ESCAPE))
+				TranslateMessage(&msg);
+			DispatchMessageW(&msg);
+			continue;
+		}
 		// IsDialogMessageW routes Tab and the arrow keys to the controls - that is all it
 		// is here for, and mouse messages are now excluded from it.
 		//
@@ -8912,6 +8947,7 @@ void closeWindow() {
 			windowPosSave(rc.left, rc.top);
 		}
 	}
+	rememberPresetFiles(a);
 	writeConfig(a);
 
 	DestroyWindow(a.hwnd);
@@ -8930,7 +8966,10 @@ void closeWindow() {
 void pushState(const ezeq::State & s) {
 	if (!app().hwnd) return;
 	App & a = app();
+	finishValue(a,false);
+	a.savedFiles[a.activeSlot].clear();
 	adoptState(a, s);
+	placeIsland(a);
 	a.meterStructureRev = 0xFFFFFFFFu;   // a different curve: re-attach every meter
 	// Keep the live slot coherent with the model. Without this, a push followed by
 	// a slot switch would write the OLD contents back over the pushed state, and

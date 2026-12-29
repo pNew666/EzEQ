@@ -6,7 +6,7 @@
 namespace ezeq {
 enum class Action : int {
 	SlotA, SlotB, SlotC, Undo, Copy, Paste, SelectAll,
-	Left, Right, Up, Down, DeletePoints, Next, Settings, Count
+	Left, Right, Up, Down, DeletePoints, Next, Settings, Redo, Count
 };
 
 struct Shortcuts {
@@ -14,14 +14,17 @@ struct Shortcuts {
 	static constexpr int firstId = 0x4500;
 	using Keys = std::array<UINT, count>;
 	static const Keys defaults;
+	static constexpr int defaultScale = 100;
 	Keys keys = defaults;
+	int scalePercent = defaultScale;
+	int themeIndex = 0;
 	bool global = true;
 	unsigned registered = 0;
 	bool configuring = false;
 
 	void start(HWND owner, const std::wstring &path);
 	void stop(HWND owner);
-	void edit(HWND owner, const std::wstring &path);
+	void edit(HWND owner, const std::wstring &path, int fitPercent);
 	Action local(UINT vk) const;
 	Action system(WPARAM id, LPARAM data) const;
 	bool conflict() const;

@@ -34,6 +34,8 @@ rather than something a test has to catch.
 | `src/ez_model.h` | `State` / `Band` / `SlotSet`, fixed-size name field, lock-free `SnapshotSlot` |
 | `src/ez_apo.h` | `State` → Equalizer APO text: `Preamp`, `Filter: ON IIR ... Coefficients`, dynamic `VSTPlugin:` lines, optional listen section |
 | `src/ez_ui.cpp` | GDI+ window: curve, nodes, knobs, presets, popups, floating plate, spectrum, hold-to-listen |
+| `src/ez_keys.cpp` / `ez_theme.h` | Settings, shortcuts, UI scale and the shared editor / spectrum palette |
+| `src/ez_value.h` / `ez_edits.h` | Numeric readout parsing, selection, point clipboard and undo/redo snapshots |
 | `src/ez_host.cpp` | `wWinMain`, DPI awareness, WASAPI sample-rate query, state load/save, single-instance mutex |
 | `src/ez_bridge.cpp` | Atomic write to APO's config directory, retry on sharing violation, telemetry |
 | `src/ez_platform.cpp` | exe path, window geometry `.ini`, config-directory discovery |
@@ -42,7 +44,7 @@ rather than something a test has to catch.
 | `src/ez_state.cpp` / `ez_state.h` | Bridge ownership, sample-rate/APO telemetry |
 | `src/ez_log.cpp` | Rotating `<exe>\EzEQ.log` (512 KB, one generation) |
 | `src/ez_version.h` | Single version source for window subtitle and PE VERSIONINFO |
-| `src/test/ez_verify.cpp` | 210-assertion DSP self-test (no SDK, no audio device) |
+| `src/test/ez_verify.cpp` | 244-assertion self-test (no SDK, no audio device) |
 | `src/test/ez_emit.cpp` | Emits a config plus the curve the UI would draw, for transfer measurement |
 | `tools/dyn-eq/ez_dyn.h` | One dynamic band: detector, envelope, self-reference, gain law, bell design |
 | `src/ez_dyn_law.h` | The gain law and `Envelope`, shared by plugin and editor meters |
@@ -92,17 +94,22 @@ Filter: ON IIR ... Coefficients ...   # the band's resting gainDb
 |---|---|
 | `<exe>\EzEQ.state` | `SlotSet`: A/B/C band arrays, active slot; versioned blob |
 | `<exe>\presets\<name>.fzeq` | One preset per file; portable with the folder |
-| `<exe>\EzEQ.ini` | Window geometry / display options |
+| `<exe>\EzEQ.ini` | Window geometry, shortcuts, theme, scale and saved filenames for A/B/C |
 | `<exe>\EzEQ.log` | Rotating diagnostic log |
-| `%ProgramData%\EqualizerAPO\config\EzEQ.txt` | Generated APO chain (Atomically replaced) |
+| `<APO config>\EzEQ.txt` | Generated APO chain (Atomically replaced) |
 
 `EzEQ.state` and `.fzeq` are plain fixed-layout structs; `ez_presets.cpp` sanitises values
 on load (range checks, canonical slope steps, old dynamic thresholds rebased to −21).
-Presets are never rewritten on load; saving writes the current state.
+Both generations of .fzeq use FZEQ version 2. The reader distinguishes 644-byte
+static files from 1412-byte dynamic-capable files by complete length and validates
+the legacy layout before calling the same stateFromV2 converter used for slots.
+Only explicit saves write the current format. Saved file actions use the complete
+filename. The short label inside State is for display. Factory names are reserved,
+and deleting a saved file detaches its name from slots and undo/redo snapshots.
 
 ## Verification
 
-- `tools/build.ps1` compiles and runs `ez_verify` (210 assertions, worst 0.0000 dB).
+- `tools/build.ps1` compiles and runs `ez_verify` (244 assertions, worst 0.0000 dB).
 - `tools/dyn-eq/build-dyn.ps1` builds `EzDynVST.dll`, `ezdyn_verify`, `ezdyn_render`,
   `emit_probe`.
 - `tools/verify_all.ps1` renders through APO's `Benchmark.exe` and compares the measured

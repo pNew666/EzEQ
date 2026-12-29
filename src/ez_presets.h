@@ -43,21 +43,27 @@ public:
 	//! happen during static initialisation.
 	void refresh();
 
-	//! Names in the order shown in the combo box. Slot 0 is always "<current>",
-	//! which is not a file but whatever is in the edit model right now.
+	//! Only saved files have indices here. Index zero is the first saved file.
 	const std::vector<pfc::string8> & names() const { return m_names; }
 	t_size count() const { return m_names.size(); }
 
-	//! Loads preset by combo index. Index 0 means "<current>" and is rejected.
+	//! New names are normalised once. Existing stems are always used verbatim.
+	static std::string fileStem(const char * name);
+	static void label(State & s, const std::string & stem);
+	static bool isFactory(const std::string & stem);
+	//! Search the last directory snapshot. count() indicates no matching file.
+	t_size find(const std::string & stem) const;
+
 	bool load(t_size index, State & out) const;
 
 	//! Saves under `name`; overwrites an existing preset of the same name.
-	bool save(const char * name, const State & s);
+	bool save(const char * name, const State & s, bool replaceExisting = true);
+	//! Preserve the exact filename, including externally renamed long names.
+	bool overwrite(t_size index, const State & s);
 
 	//! True when a preset of this name exists.
 	bool exists(const char * name) const;
 
-	//! Deletes preset by combo index. Index 0 is rejected.
 	bool erase(t_size index);
 
 	//! Absolute path of a preset file, in UTF-8, for display in the window.
@@ -68,14 +74,12 @@ private:
 	//! path cannot be read. Every file operation goes through this, because an
 	//! install path can contain characters the ANSI file APIs cannot represent.
 	static std::wstring directoryW();
-	//! The same directory as UTF-8, for display only. Never used to open a file.
-	static pfc::string8 directory();
-	static pfc::string8 sanitize(const char * name);
 	//! UTF-16 path of the preset at `index`; empty when there is no such preset.
 	std::wstring pathOfW(t_size index) const;
 	static bool readFile(const std::wstring & path, State & out);
-	static bool writeFile(const std::wstring & path, const State & s);
+	bool writeFile(const std::wstring & path, const std::string & stem, const State & s, bool replace);
 
+	std::vector<std::wstring> m_files; // complete names from FindFirstFileW
 	std::vector<pfc::string8> m_names;
 };
 
